@@ -48,6 +48,7 @@ type OpenRequest struct {
 	HiRes             bool
 	Atmos             bool
 	Video             bool
+	AlacMax           int
 	MVMaxHeight       int
 	MVAudioPriorities []string
 
@@ -223,7 +224,7 @@ func NewWithProvider(p media.Provider) *Manager {
 // openKey builds a deduplication key from the fields that determine whether
 // two Open calls would produce the same session type.
 func openKey(req OpenRequest) string {
-	flags := fmt.Sprintf("%v:%v:%v:%v:%d", req.Lossless, req.HiRes, req.Atmos, req.Video, req.MVMaxHeight)
+	flags := fmt.Sprintf("%v:%v:%v:%v:%d:%d", req.Lossless, req.HiRes, req.Atmos, req.Video, req.MVMaxHeight, req.AlacMax)
 	return req.AssetID + ":" + req.Storefront + ":" + flags
 }
 
@@ -299,6 +300,7 @@ func (m *Manager) openDirect(ctx context.Context, req OpenRequest, assetKey stri
 		HiRes:             req.HiRes,
 		Atmos:             req.Atmos,
 		Video:             req.Video,
+		AlacMax:           req.AlacMax,
 		MVMaxHeight:       req.MVMaxHeight,
 		MVAudioPriorities: req.MVAudioPriorities,
 	})

@@ -32,7 +32,24 @@ func New() (*Player, error) {
 }
 
 func newPlayer(applicationName, applicationID string) (*Player, error) {
-	inst := C.libvlc_new(0, nil)
+	// Low caching keeps localhost/callback starts snappy. PipeWire still owns
+	// the output rate; we do not pass --audio-resampler or a forced sample rate.
+	vlcArgs := []string{
+		"--file-caching=150",
+		"--network-caching=150",
+		"--live-caching=150",
+		"--disc-caching=150",
+		"--clock-jitter=0",
+		"--clock-synchro=0",
+	}
+	cArgs := make([]*C.char, len(vlcArgs))
+	for i, a := range vlcArgs {
+		cArgs[i] = C.CString(a)
+	}
+	inst := C.libvlc_new(C.int(len(cArgs)), &cArgs[0])
+	for _, c := range cArgs {
+		C.free(unsafe.Pointer(c))
+	}
 	if inst == nil {
 		return nil, fmt.Errorf("vlc: libvlc_new failed — is libvlc.so.5 in LD_LIBRARY_PATH?")
 	}

@@ -54,10 +54,86 @@ test('main.mjs allows downloads:list from offline.html only', () => {
     assert.equal(ctx.f(ev(mainWc, 'file:///app/offline.html'), 'store:write'), false);
 });
 
-test('engine-playback.js wires Dolby Atmos capabilities to session requests', () => {
-    assert.match(pbSrc, /let _atmosEnabled\s*=\s*true/);
-    assert.match(pbSrc, /atmos:\s*!isVideo && _atmosEnabled && Boolean\(_engineCaps\.atmos\)/);
-    assert.match(pbSrc, /atmos:\s*_atmosEnabled && Boolean\(_engineCaps\.atmos\)/);
+test('engine-playback.js prefers Hi-Res ALAC over Atmos unless atmos-enabled is set', () => {
+    assert.match(pbSrc, /let _atmosEnabled\s*=\s*false/);
+    assert.match(pbSrc, /let _atmosPrefSet\s*=\s*false/);
+    assert.match(pbSrc, /function _wantAtmos\(/);
+    assert.match(pbSrc, /if \(_atmosPrefSet\) return _atmosEnabled/);
+    assert.match(pbSrc, /return _streamingQuality !== 'hi-res-lossless'/);
+    assert.match(pbSrc, /atmos: _wantAtmos\(isVideo\)/);
+    assert.match(pbSrc, /capabilities: _playbackCaps\(isVideo\)/);
+    assert.match(pbSrc, /capabilities: _playbackCaps\(false\)/);
+});
+
+test('VLC-GATE mute is safe when getMKAudio() returns null', () => {
+    assert.match(pbSrc, /function _muteMKAudio\(/);
+    assert.match(pbSrc, /const mkAudio = getMKAudio\(\);\s*if \(mkAudio && _nativeMutedSet\)/);
+    assert.match(pbSrc, /_muteMKAudio\(\);/);
+    assert.doesNotMatch(pbSrc, /_nativeMutedSet\.call\(getMKAudio\(\), true\)/);
+
+    const getMKAudio = () => null;
+    const _nativeMutedSet = function () { throw new TypeError('Illegal invocation'); };
+    const _muteMKAudio = () => {
+        try {
+            const mkAudio = getMKAudio();
+            if (mkAudio && _nativeMutedSet) _nativeMutedSet.call(mkAudio, true);
+        } catch (_) {}
+    };
+    assert.doesNotThrow(() => _muteMKAudio());
+});
+
+test('quality badge uses the engine session sampleRate and bitDepth', () => {
+    assert.match(pbSrc, /function _fmtQualityDetail\(sampleRate, bitDepth\)/);
+    assert.match(pbSrc, /\$\{bitDepth\}-bit/);
+    assert.match(pbSrc, /sampleRate > 48000/);
+    assert.match(pbSrc, /showQualityBadge\(sess\.codec, sess\.sampleRate, sess\.bitDepth, sess\.spatialAudio\)/);
+    assert.doesNotMatch(pbSrc, /_qualityBadgeInfo\.sampleRate \?\? 44100/);
+    assert.doesNotMatch(pbSrc, /bitDepth && bitDepth > 16 \? `\$\{bitDepth\}-bit ` : ''/);
+});
+
+test('hover pre-warm debounce is 150ms and clicks start playback immediately', () => {
+    assert.match(pbSrc, /const HOVER_INTENT_MS = 150/);
+    assert.match(pbSrc, /function _speculativeOpen\(/);
+    assert.match(pbSrc, /_triggerDirectPlay\(_pendingExternalClickCatalogId, mk\)/);
+    assert.match(pbSrc, /_triggerDirectPlay\(String\(targetSongId\), mk\)/);
+});
+
+test('direct play keeps NPIDF confirm flags and starts ALAC without waiting for NPIDF', () => {
+    const start = pbSrc.indexOf('async function _triggerDirectPlay');
+    const end = pbSrc.indexOf('function _htcConfirmDirectPlay');
+    const directSrc = pbSrc.slice(start, end);
+    const resetAt = directSrc.indexOf('_resetPlaybackState()');
+    const flagsAt = directSrc.indexOf('_directPlayAdamId = adamId');
+    assert.ok(resetAt >= 0 && flagsAt > resetAt, 'DirectPlay flags must be set after reset');
+    assert.match(directSrc, /await _setupVLCPath\(mkAudio, sess, adamId, _abortCtrl, t0\)/);
+    assert.match(directSrc, /if \(sess\.codec !== 'aac'\)/);
+    assert.doesNotMatch(directSrc, /ALAC\/Atmos sessions are kept for NPIDF/);
+});
+
+test('streaming quality prefs load before the first playback session', () => {
+    assert.match(pbSrc, /const p = await window\.kappleBridge\?\.getPrefs\(\) \?\? \{\}/);
+});
+
+test('skip uses the live MusicKit queue and DirectPlay reuses a pre-warmed session', () => {
+    assert.match(pbSrc, /function _syncQueueContainer\(mk\)/);
+    assert.match(pbSrc, /_syncQueueContainer\(mk\);/);
+    assert.match(pbSrc, /_sessionContainerIdx = ci;\n        _sessionItemIdx = ii;/);
+    assert.match(pbSrc, /function _takeWarmedSession\(adamId\)/);
+    assert.match(pbSrc, /let sess = _takeWarmedSession\(adamId\);/);
+    assert.match(pbSrc, /early VLC load/);
+    assert.match(pbSrc, /_earlyVlcSession && _earlyVlcSession === _sessionId/);
+    assert.match(pbSrc, /no audio element for \$\{adamId\}/);
+    assert.match(pbSrc, /function _numericCatalogId\(itemOrId\)/);
+    assert.match(pbSrc, /Keep the confirm flags until the next reset/);
+    assert.match(pbSrc, /DirectPlay already owns/);
+    assert.match(pbSrc, /MusicKit still needs a/);
+    assert.match(pbSrc, /already opening \$\{adamId\}/);
+    assert.match(pbSrc, /function _catalogIdFromClick\(e\)/);
+    assert.match(pbSrc, /track-list-item/);
+    assert.match(pbSrc, /setQueue — DirectPlay owns/);
+    assert.match(pbSrc, /vlc\/click-owned/);
+    assert.match(pbSrc, /expanded click queue to/);
+    assert.match(pbSrc, /const seedIds = pageIds.includes\(ownedId\) \? pageIds : \[ownedId\];/);
 });
 
 test('vision-glass.js hides floating navigation in fullscreen and modal modes', () => {

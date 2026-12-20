@@ -44,6 +44,19 @@ test('a huge queue is windowed around the current track and keeps absolute indic
     assert.ok(body.tracks.every(t => t.signals.queueDistance <= 210));
 });
 
+test('context payload carries hiRes and atmos quality flags', async () => {
+    reset();
+    globalThis.window._kappleLossless = true;
+    globalThis.window._kappleStreamingQuality = 'hi-res-lossless';
+    globalThis.window._kappleWantAtmos = () => false;
+    const p = sc.sendContext({ type: 'queue', reason: 'q', slot: 'queue', tracks: [{ id: '1' }], currentIndex: 0 });
+    await tick(); putResolvers[0]('j'); await p;
+    const body = JSON.parse(calls.find(c => c.method === 'PUT').body);
+    assert.equal(body.lossless, true);
+    assert.equal(body.hiRes, true);
+    assert.equal(body.atmos, false);
+});
+
 test('a small queue is sent whole', async () => {
     reset();
     const p = sc.sendContext({ type: 'queue', reason: 's', slot: 'queue', tracks: [{ id: '1' }, { id: '2' }], currentIndex: 1 });

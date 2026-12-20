@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"engine/core/vlc"
 	"engine/internal/vlog"
@@ -87,6 +88,7 @@ func (s *APIServer) handleVLCLoad(w http.ResponseWriter, r *http.Request) {
 	if src == nil {
 		s.alac.done(req.SessionID) // served over HTTP (no cache); nothing of ours to wait for
 	}
+	tVLC := time.Now()
 	if src != nil {
 		vlog.Printf("[vlc] load in-process session=%s startMs=%d", req.SessionID, req.StartMs)
 		err = s.vlcPlayer.LoadSource(src)
@@ -95,6 +97,7 @@ func (s *APIServer) handleVLCLoad(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[vlc] load url=%s startMs=%d (no disk cache)", url, req.StartMs)
 		err = s.vlcPlayer.Load(url)
 	}
+	log.Printf("[playback] vlc_playing_ms=%d session=%s", time.Since(tVLC).Milliseconds(), req.SessionID)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

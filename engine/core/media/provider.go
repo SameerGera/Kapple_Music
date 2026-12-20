@@ -99,6 +99,7 @@ type OpenRequest struct {
 	HiRes    bool // true = hi-res ALAC permitted when Lossless is set; false = cap at 44100/16-bit
 	Atmos    bool
 	Video    bool // request a music video if available
+	AlacMax  int  // max ALAC sample rate in Hz; 0 = provider default
 
 	// MV variant selection hints.
 	MVMaxHeight       int

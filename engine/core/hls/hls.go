@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/grafov/m3u8"
@@ -41,6 +42,12 @@ type Variant struct {
 	Codecs           string
 	Resolution       string
 	VideoRange       string
+	// AudioGroup is the AUDIO attribute (for example "audio-alac-stereo-96000-24").
+	AudioGroup string
+	// SampleRate and BitDepth come from the matching EXT-X-MEDIA line when Apple
+	// publishes them (SAMPLE-RATE / BIT-DEPTH). Zero means the playlist did not say.
+	SampleRate int
+	BitDepth   int
 	// HDCPLevel is the HDCP-LEVEL attribute ("TYPE-0", "TYPE-1", "NONE"): the output protection the variant
 	// requires before it may be played. Empty when the playlist does not say.
 	HDCPLevel string
@@ -64,9 +71,42 @@ type Master struct {
 	Alternatives []Alternative
 }
 
+const masterCacheTTL = 2 * time.Minute
+
+type cachedMaster struct {
+	m   *Master
+	exp time.Time
+}
+
+var (
+	masterCacheMu sync.Mutex
+	masterCache   = map[string]cachedMaster{}
+)
+
+func cachedOpenMaster(rawURL string) *Master {
+	masterCacheMu.Lock()
+	defer masterCacheMu.Unlock()
+	if c, ok := masterCache[rawURL]; ok && time.Now().Before(c.exp) {
+		return c.m
+	}
+	return nil
+}
+
+func storeMaster(rawURL string, m *Master) {
+	if m == nil {
+		return
+	}
+	masterCacheMu.Lock()
+	masterCache[rawURL] = cachedMaster{m: m, exp: time.Now().Add(masterCacheTTL)}
+	masterCacheMu.Unlock()
+}
+
 // OpenMaster fetches and parses a master HLS playlist.
 // Returns an error if the URL yields a media playlist instead.
 func OpenMaster(ctx context.Context, rawURL string) (*Master, error) {
+	if m := cachedOpenMaster(rawURL); m != nil {
+		return m, nil
+	}
 	body, err := fetch(ctx, rawURL)
 	if err != nil {
 		return nil, err
@@ -75,7 +115,12 @@ func OpenMaster(ctx context.Context, rawURL string) (*Master, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parseMaster(base, rawURL, body)
+	m, err := parseMaster(base, rawURL, body)
+	if err != nil {
+		return nil, err
+	}
+	storeMaster(rawURL, m)
+	return m, nil
 }
 
 // SelectAudioVariant returns the URL of the best audio alternative.
@@ -192,8 +237,82 @@ func (m *Master) SelectVideoVariantWithCodec(maxHeight int) (variantURL, codecs,
 	return "", "", "", fmt.Errorf("no video variant at or below %dp", maxHeight)
 }
 
+// alacGroupRe pulls sample rate and bit depth out of Apple's ALAC GROUP-ID /
+// AUDIO attribute, e.g. "audio-alac-stereo-96000-24".
+var alacGroupRe = regexp.MustCompile(`(?i)alac(?:-stereo)?-(\d{4,6})-(\d{1,2})`)
+
+// SelectALAC returns the highest-quality ALAC variant whose sample rate is at
+// most alacMax (0 = no cap). If every ALAC variant is above the cap, the lowest
+// rate is returned so playback still starts. sampleRate/bitDepth are taken from
+// the chosen variant (0 when the playlist did not declare them).
+func (m *Master) SelectALAC(alacMax int) (url string, sampleRate, bitDepth int) {
+	type cand struct {
+		v     Variant
+		rate  int
+		depth int
+	}
+	var fitting, overflow []cand
+	for _, v := range m.Variants {
+		if !strings.Contains(strings.ToLower(v.Codecs), "alac") {
+			continue
+		}
+		rate, depth := v.SampleRate, v.BitDepth
+		if rate == 0 {
+			rate, depth = alacFormatFromText(v.AudioGroup + " " + v.URL)
+		}
+		c := cand{v: v, rate: rate, depth: depth}
+		if alacMax > 0 && rate > alacMax {
+			overflow = append(overflow, c)
+			continue
+		}
+		fitting = append(fitting, c)
+	}
+	pick := fitting
+	if len(pick) == 0 {
+		pick = overflow
+		// Prefer the lowest rate above the cap so a 96 kHz DAC is not forced
+		// onto 192 kHz when a nearer fallback exists.
+		if len(pick) > 0 {
+			best := pick[0]
+			for _, c := range pick[1:] {
+				if c.rate > 0 && (best.rate == 0 || c.rate < best.rate) {
+					best = c
+				} else if c.rate == best.rate && c.v.Bandwidth > best.v.Bandwidth {
+					best = c
+				}
+			}
+			return best.v.URL, best.rate, best.depth
+		}
+		return "", 0, 0
+	}
+	best := pick[0]
+	for _, c := range pick[1:] {
+		if c.rate != best.rate {
+			if c.rate > best.rate {
+				best = c
+			}
+			continue
+		}
+		if c.v.Bandwidth > best.v.Bandwidth {
+			best = c
+		}
+	}
+	return best.v.URL, best.rate, best.depth
+}
+
+func alacFormatFromText(s string) (sampleRate, bitDepth int) {
+	m := alacGroupRe.FindStringSubmatch(s)
+	if len(m) != 3 {
+		return 0, 0
+	}
+	fmt.Sscanf(m[1], "%d", &sampleRate)
+	fmt.Sscanf(m[2], "%d", &bitDepth)
+	return sampleRate, bitDepth
+}
+
 // SelectByCodec returns the URL of the highest-bandwidth variant whose Codecs
 // field contains the given string.  Falls back to highest bandwidth on no match.
+// ALAC callers that need a sample-rate cap should use SelectALAC instead.
 func (m *Master) SelectByCodec(codec string) string {
 	codec = strings.ToLower(codec)
 	var best, fallback Variant
@@ -270,7 +389,74 @@ var (
 	mediaGroupIDRe = regexp.MustCompile(`(?:[:,]\s*)GROUP-ID="([^"]*)"`)
 	mediaNameRe    = regexp.MustCompile(`(?:[:,]\s*)NAME="([^"]*)"`)
 	mediaURIRe     = regexp.MustCompile(`(?:[:,]\s*)URI="([^"]*)"`)
+	audioAttrRe    = regexp.MustCompile(`(?:[:,]\s*)AUDIO="([^"]*)"`)
+	sampleRateRe   = regexp.MustCompile(`(?:[:,]\s*)SAMPLE-RATE=(\d+)`)
+	bitDepthRe     = regexp.MustCompile(`(?:[:,]\s*)BIT-DEPTH=(\d+)`)
 )
+
+type audioFormat struct {
+	sampleRate int
+	bitDepth   int
+}
+
+// audioFormatsByGroup reads SAMPLE-RATE / BIT-DEPTH from EXT-X-MEDIA lines,
+// keyed by GROUP-ID. Apple publishes ALAC rates there rather than on STREAM-INF.
+func audioFormatsByGroup(master string) map[string]audioFormat {
+	out := map[string]audioFormat{}
+	for _, raw := range strings.Split(master, "\n") {
+		line := strings.TrimSpace(raw)
+		if !strings.HasPrefix(line, "#EXT-X-MEDIA:") {
+			continue
+		}
+		gm := mediaGroupIDRe.FindStringSubmatch(line)
+		if gm == nil {
+			continue
+		}
+		var af audioFormat
+		if m := sampleRateRe.FindStringSubmatch(line); m != nil {
+			af.sampleRate, _ = atoi(m[1])
+		}
+		if m := bitDepthRe.FindStringSubmatch(line); m != nil {
+			af.bitDepth, _ = atoi(m[1])
+		}
+		if af.sampleRate == 0 {
+			af.sampleRate, af.bitDepth = alacFormatFromText(gm[1])
+		}
+		if af.sampleRate > 0 || af.bitDepth > 0 {
+			out[gm[1]] = af
+		}
+	}
+	return out
+}
+
+func atoi(s string) (int, error) {
+	var n int
+	_, err := fmt.Sscanf(s, "%d", &n)
+	return n, err
+}
+
+// streamAudioGroups maps each variant URI to its AUDIO attribute.
+func streamAudioGroups(master string) map[string]string {
+	out := map[string]string{}
+	pending := ""
+	for _, raw := range strings.Split(master, "\n") {
+		line := strings.TrimSpace(raw)
+		switch {
+		case strings.HasPrefix(line, "#EXT-X-STREAM-INF:"):
+			pending = ""
+			if m := audioAttrRe.FindStringSubmatch(line); m != nil {
+				pending = m[1]
+			}
+		case line == "" || strings.HasPrefix(line, "#"):
+		default:
+			if pending != "" {
+				out[line] = pending
+			}
+			pending = ""
+		}
+	}
+	return out
+}
 
 // appendUnattachedMediaAlts parses standalone #EXT-X-MEDIA lines (m3u8 v0.12+ omits groups unreferenced by any EXT-X-STREAM-INF).
 func appendUnattachedMediaAlts(master string, add func(groupID, name, rawURI string)) {
@@ -845,10 +1031,11 @@ func fetch(ctx context.Context, rawURL string) ([]byte, error) {
 var playlistClient = &http.Client{
 	Timeout: 15 * time.Second,
 	Transport: &http.Transport{
-		MaxIdleConns:        20,
-		IdleConnTimeout:     30 * time.Second,
-		MaxIdleConnsPerHost: 10,
+		MaxIdleConns:        64,
+		IdleConnTimeout:     90 * time.Second,
+		MaxIdleConnsPerHost: 16,
 		TLSHandshakeTimeout: 10 * time.Second,
+		ForceAttemptHTTP2:   true,
 	},
 }
 
@@ -874,6 +1061,9 @@ func fetchWithHeaders(ctx context.Context, rawURL string, headers map[string]str
 // OpenMasterAuth is like OpenMaster but adds Apple Music auth headers.
 // Use this for playlists at play.itunes.apple.com that require authentication.
 func OpenMasterAuth(ctx context.Context, rawURL, token, mut string) (*Master, error) {
+	if m := cachedOpenMaster(rawURL); m != nil {
+		return m, nil
+	}
 	headers := map[string]string{
 		"Authorization":            "Bearer " + token,
 		"x-apple-music-user-token": mut,
@@ -887,7 +1077,12 @@ func OpenMasterAuth(ctx context.Context, rawURL, token, mut string) (*Master, er
 	if err != nil {
 		return nil, err
 	}
-	return parseMaster(base, rawURL, body)
+	m, err := parseMaster(base, rawURL, body)
+	if err != nil {
+		return nil, err
+	}
+	storeMaster(rawURL, m)
+	return m, nil
 }
 
 func parseMaster(base *url.URL, rawURL string, body []byte) (*Master, error) {
@@ -909,6 +1104,8 @@ func parseMaster(base *url.URL, rawURL string, body []byte) (*Master, error) {
 	pl := from.(*m3u8.MasterPlaylist)
 	m := &Master{baseURL: base}
 	cpc := allowedCPCByURI(string(body))
+	audioGroups := streamAudioGroups(string(body))
+	audioFmts := audioFormatsByGroup(string(body))
 	seenAlt := make(map[Alternative]struct{})
 	addAlt := func(groupID, name, rawURI string) {
 		if rawURI == "" {
@@ -934,6 +1131,11 @@ func parseMaster(base *url.URL, rawURL string, body []byte) (*Master, error) {
 		if err != nil {
 			continue
 		}
+		group := audioGroups[v.URI]
+		af := audioFmts[group]
+		if af.sampleRate == 0 {
+			af.sampleRate, af.bitDepth = alacFormatFromText(group + " " + v.URI)
+		}
 		m.Variants = append(m.Variants, Variant{
 			URL:              varURL.String(),
 			Bandwidth:        v.Bandwidth,
@@ -943,6 +1145,9 @@ func parseMaster(base *url.URL, rawURL string, body []byte) (*Master, error) {
 			VideoRange:       v.VideoRange,
 			HDCPLevel:        v.HDCPLevel,
 			AllowedCPC:       cpc[v.URI],
+			AudioGroup:       group,
+			SampleRate:       af.sampleRate,
+			BitDepth:         af.bitDepth,
 		})
 		for _, alt := range v.Alternatives {
 			if alt != nil {

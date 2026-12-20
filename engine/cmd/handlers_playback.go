@@ -155,11 +155,24 @@ func (s *APIServer) handleCreatePlayback(w http.ResponseWriter, r *http.Request)
 	// API round-trip (~1–3 s) and lets playback start immediately. Lossless
 	// and AAC sessions are tracked separately — the scheduler now pre-warms
 	// at whichever quality the renderer reported via ContextPayload.Lossless.
+	alacMax := req.Capabilities.AlacMax
+	if alacMax <= 0 {
+		alacMax = s.alacMax
+	}
+	quality := prefetch.Quality{
+		Lossless: req.Capabilities.Lossless,
+		HiRes:    req.Capabilities.HiRes,
+		Atmos:    req.Capabilities.Atmos,
+		AlacMax:  alacMax,
+	}
+
 	var sess *playback.Session
-	if !req.Capabilities.Atmos && !req.Capabilities.Video {
-		if sessionID, ok := s.scheduler.TakePreWarmed(req.AssetID, req.Capabilities.Lossless); ok {
+	cacheHit := false
+	if !req.Capabilities.Video {
+		if sessionID, ok := s.scheduler.TakePreWarmed(req.AssetID, quality); ok {
 			if preOpened, found := s.pm.GetSession(sessionID); found {
 				sess = preOpened
+				cacheHit = true
 			}
 		}
 	}
@@ -181,6 +194,7 @@ func (s *APIServer) handleCreatePlayback(w http.ResponseWriter, r *http.Request)
 			HiRes:       req.Capabilities.HiRes,
 			Video:       req.Capabilities.Video,
 			Atmos:       req.Capabilities.Atmos,
+			AlacMax:     alacMax,
 			Language:    s.lang(r),
 			MVMaxHeight: req.MVMaxHeight,
 		})
@@ -208,12 +222,47 @@ func (s *APIServer) handleCreatePlayback(w http.ResponseWriter, r *http.Request)
 		s.openLatency.Record(latMs)
 	}
 
+	uiToEngineMs := int64(0)
+	if req.ClickedAt > 0 {
+		uiToEngineMs = time.Now().UnixMilli() - req.ClickedAt
+	}
+	log.Printf("[playback] open asset=%s codec=%s sr=%d bd=%d cache_hit=%v ui_to_engine_ms=%d",
+		sess.AssetID, sess.Codec, sess.SampleRate, sess.BitDepth, cacheHit, uiToEngineMs)
 	s.events.emit("playback.created", map[string]any{
 		"sessionId": sess.ID,
 		"assetId":   sess.AssetID,
 		"codec":     sess.Codec,
 	})
+	// Start the decrypt/download immediately so the first VLC read is not waiting
+	// on a cold CDN fetch after the renderer finishes session setup.
+	s.startPlaybackCache(sess)
 	writeJSON(w, http.StatusCreated, sess)
+}
+
+// startPlaybackCache begins a streaming disk-cache download for a song session.
+// VLC can then attach to the in-progress file instead of waiting for vlc/load
+// to start the CDN fetch. Safe to call more than once: an in-flight writer or
+// a committed cache entry is left alone.
+func (s *APIServer) startPlaybackCache(sess *playback.Session) {
+	if s.diskCache == nil || sess == nil || !sess.Capabilities.Audio || sess.Capabilities.Video {
+		return
+	}
+	switch sess.Codec {
+	case "alac", "atmos", "ec-3":
+	default:
+		return
+	}
+	if _, cached := s.diskCache.Path(sess.AssetID, sess.Codec); cached {
+		return
+	}
+	if spw := s.diskCache.GetStreaming(sess.AssetID, sess.Codec); spw != nil {
+		return
+	}
+	spw, err := s.diskCache.BeginStreamingPut(sess.AssetID, sess.Codec)
+	if err != nil || spw == nil {
+		return
+	}
+	s.startCacheDownload(sess.ID, spw)
 }
 
 func (s *APIServer) handlePlaybackAudio(w http.ResponseWriter, r *http.Request) {
@@ -484,6 +533,9 @@ func (s *APIServer) handlePlaybackContext(w http.ResponseWriter, r *http.Request
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
+	}
+	if payload.AlacMax <= 0 {
+		payload.AlacMax = s.alacMax
 	}
 	jobID := s.scheduler.Submit(payload)
 	writeJSON(w, http.StatusAccepted, map[string]string{"jobId": jobID})

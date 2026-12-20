@@ -14,6 +14,10 @@ const userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 
 var apiClient = &http.Client{
 	Timeout: 30 * time.Second,
 	Transport: &http.Transport{
+		MaxIdleConns:        64,
 		MaxIdleConnsPerHost: 20,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
+		ForceAttemptHTTP2:   true,
 	},
 }

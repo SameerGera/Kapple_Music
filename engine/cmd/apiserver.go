@@ -108,6 +108,14 @@ func (a *drmAccountAdapter) DecryptItunSamples(ctx context.Context, adamID uint6
 	return a.dm.DecryptItunSamples(ctx, adamID, samples)
 }
 
+func (a *drmAccountAdapter) GetHLSURL(ctx context.Context, adamID string) (string, error) {
+	id, err := strconv.ParseUint(adamID, 10, 64)
+	if err != nil {
+		return "", err
+	}
+	return a.dm.GetM3U8(ctx, id)
+}
+
 // ── Request / response types ──────────────────────────────────────────────────
 
 // PlaybackRequest is the POST /api/v1/playback request body.
@@ -125,8 +133,10 @@ type PlaybackRequest struct {
 		HiRes    bool `json:"hiRes"` // true = hi-res ALAC permitted; false = cap at 44100/16-bit
 		Video    bool `json:"video"`
 		Atmos    bool `json:"atmos"`
+		AlacMax  int  `json:"alacMax,omitempty"`
 	} `json:"capabilities"`
-	MVMaxHeight int `json:"mvMaxHeight"` // 0 = auto (defaults to 1080 in provider)
+	MVMaxHeight int   `json:"mvMaxHeight"`         // 0 = auto (defaults to 1080 in provider)
+	ClickedAt   int64 `json:"clickedAt,omitempty"` // renderer click time (Unix ms) for ui_to_engine_ms
 }
 
 // StreamInfo describes one available stream quality returned by GET /metadata.
@@ -480,6 +490,7 @@ type APIServer struct {
 	libStore    *library.Store      // local library metadata cache (songs, playlists)
 	vlcPlayer   *vlc.Player         // nil when libvlc is not available
 	vlcGate     vlcGate             // session that currently owns vlcPlayer
+	alacMax     int                 // config.yaml alac-max; 0 = provider default
 
 	tokenMu     sync.RWMutex
 	cachedToken string // bearer token cached from the most recent browser request
@@ -503,7 +514,10 @@ type ServerConfig struct {
 	DRMBaseDir    string
 	// ExportFloorKbps is the minimum export rate (KiB/s) while playback
 	// streams; 0 selects the export package default.
-	ExportFloorKbps int
+	ExportFloorKbps   int
+	AlacMax           int
+	GetM3u8FromDevice bool
+	GetM3u8Mode       string
 }
 
 // NewAPIServer wires all routes.
@@ -624,7 +638,14 @@ func NewAPIServer(port int, cfg ServerConfig) *APIServer {
 		cbcsDialer = s.dm
 		acctSource = &drmAccountAdapter{dm: s.dm, getMUT: s.musicUserToken}
 	}
-	s.pm = playback.NewWithProvider(apple.NewProviderWithCBCS(cbcsDialer, acctSource))
+	prov := apple.NewProviderWithCBCS(cbcsDialer, acctSource)
+	apple.ConfigurePlayback(prov, apple.PlaybackConfig{
+		AlacMax:           cfg.AlacMax,
+		GetM3u8FromDevice: cfg.GetM3u8FromDevice,
+		GetM3u8Mode:       cfg.GetM3u8Mode,
+	})
+	s.pm = playback.NewWithProvider(prov)
+	s.alacMax = cfg.AlacMax
 	s.installReleaseHook()
 
 	// Prefetch scheduler — credentials are resolved lazily at Submit time

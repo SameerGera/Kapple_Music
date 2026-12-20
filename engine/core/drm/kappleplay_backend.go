@@ -789,7 +789,12 @@ func (b *kappleplayBackend) DialCBCS(ctx context.Context) (net.Conn, error) {
 			}, nil
 		})
 		if err != nil {
-			log.Printf("[drm] CBCS session ended: %v", err)
+			if errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) ||
+				strings.Contains(err.Error(), "context canceled") {
+				vlog.Printf("[drm] CBCS session ended: %v", err)
+			} else {
+				log.Printf("[drm] CBCS session ended: %v", err)
+			}
 		}
 	}()
 

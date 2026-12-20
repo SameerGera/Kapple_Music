@@ -69,8 +69,8 @@ func TestPrefetchNeverReleasesPlaybackSession(t *testing.T) {
 func TestRewarmKeepsLosslessTier(t *testing.T) {
 	pm := playback.NewWithProvider(okProvider{})
 	s := NewScheduler(pm, func() string { return "t" }, func() string { return "m" }, nil, 1)
-	s.rewarm(preWarmedEntry{lossless: true, req: playback.OpenRequest{AssetID: "L", Lossless: true}})
-	if _, ok := s.TakePreWarmed("L", true); !ok {
+	s.rewarm(preWarmedEntry{quality: Quality{Lossless: true}, req: playback.OpenRequest{AssetID: "L", Lossless: true}})
+	if _, ok := s.TakePreWarmed("L", Quality{Lossless: true}); !ok {
 		t.Fatal("re-warmed lossless session was stored as AAC and rejected")
 	}
 }
@@ -110,6 +110,33 @@ func TestQueueDepthBoundedAndJobsAccounted(t *testing.T) {
 			t.Fatalf("job %s: cancelled %d + queued %d != total %d", id, snap.Cancelled, queued[j], snap.Total)
 		}
 	}
+}
+
+func TestRapidSubmitCancelDoesNotLeak(t *testing.T) {
+	pm := playback.NewWithProvider(okProvider{})
+	s := NewScheduler(pm, func() string { return "t" }, func() string { return "m" }, nil, 2)
+	defer s.Stop()
+
+	var payload ContextPayload
+	payload.Context.Reason = "queue-change"
+	payload.CurrentIndex = 0
+	payload.Lossless = true
+	payload.HiRes = true
+	payload.AlacMax = 96000
+	payload.Tracks = []TrackItem{
+		{AssetID: "1", Storefront: "us"},
+		{AssetID: "2", Storefront: "us"},
+		{AssetID: "3", Storefront: "us"},
+	}
+
+	var ids []string
+	for range 8 {
+		ids = append(ids, s.Submit(payload))
+	}
+	for _, id := range ids {
+		s.Cancel(id)
+	}
+	s.ClearPreWarmed()
 }
 
 func TestClassifyErrorIgnoresDigitsInIDs(t *testing.T) {

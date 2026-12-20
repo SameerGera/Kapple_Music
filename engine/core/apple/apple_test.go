@@ -2,6 +2,9 @@ package apple
 
 import (
 	"testing"
+
+	"engine/core/media"
+	"engine/core/pipeline"
 )
 
 // White-box tests for the unexported helpers.
@@ -39,12 +42,29 @@ func TestTraitSet_Empty(t *testing.T) {
 	}
 }
 
+func TestSelectSongCodec_HiResBeatsAtmosUnlessRequested(t *testing.T) {
+	t.Parallel()
+	traits := traitSet([]string{"atmos", "hi-res-lossless", "lossless"})
+	codec, _, _, _ := selectSongCodec(media.OpenRequest{Lossless: true, HiRes: true, Atmos: false}, traits)
+	if codec != pipeline.CodecALAC {
+		t.Errorf("hi-res without Atmos request: got %s want alac", codec)
+	}
+	codec, _, _, _ = selectSongCodec(media.OpenRequest{Lossless: true, HiRes: true, Atmos: true}, traits)
+	if codec != pipeline.CodecAtmos {
+		t.Errorf("explicit Atmos override: got %s want atmos", codec)
+	}
+	codec, _, _, _ = selectSongCodec(media.OpenRequest{Lossless: true, HiRes: false, Atmos: true}, traits)
+	if codec != pipeline.CodecAtmos {
+		t.Errorf("Atmos when not requesting Hi-Res: got %s want atmos", codec)
+	}
+}
+
 func TestExtractALACQuality_HiRes(t *testing.T) {
 	t.Parallel()
-	// A hi-res trait like "lossless-audio-192-24" → sampleRate 192, bitDepth 24.
+	// A hi-res trait like "lossless-audio-192-24" → sampleRate 192000, bitDepth 24.
 	sr, bd := extractALACQuality([]string{"lossless-audio-192-24"})
-	if sr != 192 || bd != 24 {
-		t.Errorf("got %d/%d want 192/24", sr, bd)
+	if sr != 192000 || bd != 24 {
+		t.Errorf("got %d/%d want 192000/24", sr, bd)
 	}
 }
 

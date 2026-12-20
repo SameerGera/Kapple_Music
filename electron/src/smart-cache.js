@@ -112,6 +112,8 @@ class SmartCache {
             context: { type, id: id ?? null, reason },
             currentIndex: currentIndex ?? -1,
             lossless: window._kappleLossless ?? false,
+            hiRes:    !!(window._kappleLossless && window._kappleStreamingQuality === 'hi-res-lossless'),
+            atmos:    typeof window._kappleWantAtmos === 'function' ? window._kappleWantAtmos() : false,
             tracks: tracks.slice(start, start + MAX_CONTEXT_TRACKS).map((t, k) => {
                 const i = start + k;
                 const assetId = t?.playParams?.catalogId ?? t?.attributes?.playParams?.catalogId

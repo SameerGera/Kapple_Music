@@ -88,7 +88,7 @@ func TestTakePreWarmed_ExpiredReturnsNotFound(t *testing.T) {
 		expiresAt: time.Now().Add(-time.Hour), // already expired
 	}
 
-	id, ok := s.TakePreWarmed("asset1", false)
+	id, ok := s.TakePreWarmed("asset1", Quality{})
 	if ok {
 		t.Errorf("expected ok=false for expired entry, got sessionID=%q", id)
 	}
@@ -109,7 +109,7 @@ func TestTakePreWarmed_ValidReturnsSession(t *testing.T) {
 		expiresAt: time.Now().Add(time.Hour),
 	}
 
-	id, ok := s.TakePreWarmed("asset2", false)
+	id, ok := s.TakePreWarmed("asset2", Quality{})
 	if !ok {
 		t.Fatal("expected ok=true for valid entry")
 	}
@@ -117,7 +117,7 @@ func TestTakePreWarmed_ValidReturnsSession(t *testing.T) {
 		t.Errorf("expected sessionID %q, got %q", "sess-2", id)
 	}
 	// Must be consumed on first successful take.
-	_, ok2 := s.TakePreWarmed("asset2", false)
+	_, ok2 := s.TakePreWarmed("asset2", Quality{})
 	if ok2 {
 		t.Error("TakePreWarmed must consume the entry — second call must return ok=false")
 	}
@@ -137,11 +137,11 @@ func TestTakePreWarmed_QualityMismatchRejected(t *testing.T) {
 	s.preWarmed["asset3"] = preWarmedEntry{
 		sessionID: "sess-3",
 		expiresAt: time.Now().Add(time.Hour),
-		lossless:  false, // warmed for AAC
+		quality:   Quality{}, // warmed for AAC
 	}
 
 	// Requesting lossless must not receive the AAC session.
-	if id, ok := s.TakePreWarmed("asset3", true); ok {
+	if id, ok := s.TakePreWarmed("asset3", Quality{Lossless: true}); ok {
 		t.Errorf("expected ok=false on quality mismatch, got sessionID=%q", id)
 	}
 	// The mismatched entry is released, not left behind for a later caller to hit.
@@ -153,11 +153,47 @@ func TestTakePreWarmed_QualityMismatchRejected(t *testing.T) {
 	s.preWarmed["asset4"] = preWarmedEntry{
 		sessionID: "sess-4",
 		expiresAt: time.Now().Add(time.Hour),
-		lossless:  true,
+		quality:   Quality{Lossless: true},
 	}
-	id, ok := s.TakePreWarmed("asset4", true)
+	id, ok := s.TakePreWarmed("asset4", Quality{Lossless: true})
 	if !ok || id != "sess-4" {
 		t.Errorf("expected sess-4 on quality match, got %q ok=%v", id, ok)
+	}
+}
+
+func TestTakePreWarmed_HiResDoesNotTake44100(t *testing.T) {
+	s := &Scheduler{
+		preWarmed:  map[string]preWarmedEntry{},
+		wq:         newWorkQueue(),
+		latencies:  ring.New(10),
+		queueWaits: ring.New(10),
+	}
+	s.preWarmed["asset-hires"] = preWarmedEntry{
+		sessionID: "sess-441",
+		expiresAt: time.Now().Add(time.Hour),
+		quality:   Quality{Lossless: true, HiRes: false, AlacMax: 48000},
+	}
+	if id, ok := s.TakePreWarmed("asset-hires", Quality{Lossless: true, HiRes: true, AlacMax: 96000}); ok {
+		t.Errorf("Hi-Res play must not receive a 44.1 kHz pre-warm, got %q", id)
+	}
+
+	s.preWarmed["asset-ok"] = preWarmedEntry{
+		sessionID: "sess-hires",
+		expiresAt: time.Now().Add(time.Hour),
+		quality:   Quality{Lossless: true, HiRes: true, Atmos: false, AlacMax: 96000},
+	}
+	id, ok := s.TakePreWarmed("asset-ok", Quality{Lossless: true, HiRes: true, AlacMax: 96000})
+	if !ok || id != "sess-hires" {
+		t.Errorf("matching Hi-Res pre-warm: got %q ok=%v", id, ok)
+	}
+
+	s.preWarmed["asset-atmos"] = preWarmedEntry{
+		sessionID: "sess-atmos",
+		expiresAt: time.Now().Add(time.Hour),
+		quality:   Quality{Lossless: true, HiRes: true, Atmos: true, AlacMax: 96000},
+	}
+	if id, ok := s.TakePreWarmed("asset-atmos", Quality{Lossless: true, HiRes: true, Atmos: false, AlacMax: 96000}); ok {
+		t.Errorf("Atmos pre-warm must not satisfy a Hi-Res ALAC request, got %q", id)
 	}
 }
 
@@ -168,7 +204,7 @@ func TestTakePreWarmed_MissingReturnsNotFound(t *testing.T) {
 		latencies:  ring.New(10),
 		queueWaits: ring.New(10),
 	}
-	_, ok := s.TakePreWarmed("nonexistent", false)
+	_, ok := s.TakePreWarmed("nonexistent", Quality{})
 	if ok {
 		t.Error("TakePreWarmed must return ok=false for missing asset")
 	}

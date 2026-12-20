@@ -47,9 +47,10 @@ const cbcsPrefetchKey = "skd://itunes.apple.com/P000000000/s1/e1"
 var cbcsHTTPClient = &http.Client{
 	Transport: &http.Transport{
 		DisableCompression:  true,
-		MaxIdleConns:        8,
-		MaxIdleConnsPerHost: 4,
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 16,
 		IdleConnTimeout:     90 * time.Second,
+		ForceAttemptHTTP2:   true,
 		// Force IPv4: Apple CDN AAAA records may resolve but be unreachable.
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			return (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, "tcp4", addr)
@@ -707,6 +708,29 @@ func (s *cbcsSkipSource) streamAttemptSkip(ctx context.Context, w io.Writer) err
 		return fmt.Errorf("cbcs seek: build request: %w", err)
 	}
 	tr.RecordCBCSDownloadStart()
+	type dialOut struct {
+		conn net.Conn
+		err  error
+	}
+	dialCh := make(chan dialOut, 1)
+	go func() {
+		tr.RecordCBCSDialStart()
+		conn, err := s.dialer.DialCBCS(ctx)
+		if err == nil {
+			tr.RecordCBCSDialConnected()
+		}
+		dialCh <- dialOut{conn, err}
+	}()
+	dialTaken := false
+	defer func() {
+		if dialTaken {
+			return
+		}
+		dr := <-dialCh
+		if dr.conn != nil {
+			dr.conn.Close()
+		}
+	}()
 	resp, err := cbcsHTTPClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("cbcs seek: download: %w", err)
@@ -717,14 +741,12 @@ func (s *cbcsSkipSource) streamAttemptSkip(ctx context.Context, w io.Writer) err
 	}
 
 	stalled := newStallDetector(resp.Body, cbcsStallTimeout, cancel)
-
-	tr.RecordCBCSDialStart()
-	conn, err := s.dialer.DialCBCS(ctx)
-	if err != nil {
-		return fmt.Errorf("cbcs seek: dial: %w", err)
+	dr := <-dialCh
+	dialTaken = true
+	if dr.err != nil {
+		return fmt.Errorf("cbcs seek: dial: %w", dr.err)
 	}
-	tr.RecordCBCSDialConnected()
-	dc := newDRMConn(ctx, s.dialer, conn)
+	dc := newDRMConn(ctx, s.dialer, dr.conn)
 	defer dc.close()
 
 	inBuf := bufio.NewReader(stalled)
@@ -846,6 +868,31 @@ func (s *cbcsSource) streamAttempt(ctx context.Context, w io.Writer) error {
 		return fmt.Errorf("cbcs: build request: %w", err)
 	}
 	tr.RecordCBCSDownloadStart()
+	tDial := time.Now()
+	type dialOut struct {
+		conn net.Conn
+		err  error
+	}
+	dialCh := make(chan dialOut, 1)
+	go func() {
+		tr.RecordCBCSDialStart()
+		conn, err := s.dialer.DialCBCS(ctx)
+		if err == nil {
+			tr.RecordCBCSDialConnected()
+		}
+		dialCh <- dialOut{conn, err}
+	}()
+	dialTaken := false
+	defer func() {
+		if dialTaken {
+			return
+		}
+		dr := <-dialCh
+		if dr.conn != nil {
+			dr.conn.Close()
+		}
+	}()
+
 	resp, err := cbcsHTTPClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("cbcs: download: %w", err)
@@ -859,16 +906,6 @@ func (s *cbcsSource) streamAttempt(ctx context.Context, w io.Writer) error {
 	}
 
 	stalled := newStallDetector(resp.Body, cbcsStallTimeout, cancel)
-
-	tr.RecordCBCSDialStart()
-	conn, err := s.dialer.DialCBCS(ctx)
-	if err != nil {
-		return fmt.Errorf("cbcs: dial: %w", err)
-	}
-	tr.RecordCBCSDialConnected()
-	dc := newDRMConn(ctx, s.dialer, conn)
-	defer dc.close()
-
 	inBuf := bufio.NewReader(stalled)
 	outBuf := bufio.NewWriter(w)
 
@@ -876,6 +913,16 @@ func (s *cbcsSource) streamAttempt(ctx context.Context, w io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("cbcs: read init: %w", err)
 	}
+
+	dr := <-dialCh
+	dialTaken = true
+	drmKeyMs := time.Since(tDial).Milliseconds()
+	if dr.err != nil {
+		return fmt.Errorf("cbcs: dial: %w", dr.err)
+	}
+	dc := newDRMConn(ctx, s.dialer, dr.conn)
+	defer dc.close()
+	_ = drmKeyMs
 	if init == nil {
 		return fmt.Errorf("cbcs: no init segment in file")
 	}
@@ -894,6 +941,8 @@ func (s *cbcsSource) streamAttempt(ctx context.Context, w io.Writer) error {
 	if err := outBuf.Flush(); err != nil {
 		return fmt.Errorf("cbcs: flush init: %w", err)
 	}
+	firstByteMs := time.Since(tDial).Milliseconds()
+	log.Printf("[playback] cbcs adamID=%s drm_key_ms=%d first_byte_ms=%d", s.adamID, drmKeyMs, firstByteMs)
 
 	var accumulatedTfdt uint64
 	for i := 0; ; i++ {

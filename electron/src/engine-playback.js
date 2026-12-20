@@ -442,6 +442,116 @@ function _sessionFlatIdx(ci, ii) {
     for (let i = 0; i < ci; i++) n += _sessionContainers[i].items.length;
     return n + ii;
 }
+
+// Keep next/prev aligned with MusicKit's live queue. DirectPlay can start audio
+// before NPIDF rebuilds _sessionContainers, and a later NPIDF can replace a full
+// album snapshot with a one-track queue — both leave skip as a no-op.
+function _syncQueueContainer(mk) {
+    const mkItems = mk?.queue?.items ?? [];
+    const ids = mkItems.map(_extractItemId).filter(Boolean);
+    if (!ids.length) return;
+    const pos = Math.max(0, Math.min(mk.queue?.position ?? 0, ids.length - 1));
+    const playingId = _extractItemId(mk.nowPlayingItem) || _currentAssetId || ids[pos];
+    let ci = _sessionContainerIdx;
+    let cur = ci >= 0 ? _sessionContainers[ci] : null;
+    const same = !!(cur && cur.items.length === ids.length && cur.items.every((id, i) => id === ids[i]));
+    if (!same) {
+        if (cur && cur.items.length && cur.items.every(id => ids.includes(id))) {
+            cur.items = ids.slice();
+        } else {
+            ci = _sessionContainers.findIndex(c =>
+                c.items.length === ids.length && c.items.every((id, i) => id === ids[i]));
+            if (ci < 0) {
+                _sessionContainers.push({ items: ids.slice() });
+                ci = _sessionContainers.length - 1;
+            }
+            _sessionContainerIdx = ci;
+            cur = _sessionContainers[ci];
+        }
+    }
+    if (playingId && ids[pos] === playingId) {
+        _sessionItemIdx = pos;
+    } else if (playingId) {
+        const idx = cur.items.indexOf(playingId);
+        _sessionItemIdx = idx >= 0 ? idx : pos;
+    } else {
+        _sessionItemIdx = pos;
+    }
+}
+
+function _numericCatalogId(itemOrId) {
+    if (itemOrId == null) return null;
+    if (typeof itemOrId === 'object') {
+        const cid = itemOrId.playParams?.catalogId
+            ?? itemOrId.attributes?.playParams?.catalogId
+            ?? itemOrId.id
+            ?? itemOrId.playParams?.id
+            ?? itemOrId.attributes?.playParams?.id;
+        return _numericCatalogId(cid);
+    }
+    const raw = String(itemOrId);
+    const stripped = raw.startsWith('a.') ? raw.slice(2) : raw;
+    return /^\d{7,12}$/.test(stripped) ? stripped : null;
+}
+
+function _directPlayOwns(adamId) {
+    if (!adamId) return false;
+    const id = String(adamId);
+    if (_directPlayAdamId && String(_directPlayAdamId) === id) return true;
+    return !!( _currentAssetId && String(_currentAssetId) === id && (_vlcLive || _sessionId) );
+}
+
+function _songIdFromHref(href) {
+    const song = String(href || '').match(/\/song\/[^/?#]+\/(\d{7,12})(?:[/?#]|$)/);
+    return song ? song[1] : null;
+}
+
+function _catalogIdFromClick(e) {
+    let el = e?.target;
+    for (let depth = 0; depth < 14 && el; depth++) {
+        const did = el.dataset?.id || el.dataset?.contentId || el.dataset?.songId || el.getAttribute?.('adam-id');
+        const fromData = _numericCatalogId(did);
+        if (fromData && !(el.tagName === 'A' && /\/album\//.test(el.href || ''))) return fromData;
+        if (el.tagName === 'A' && el.href) {
+            const song = _songIdFromHref(el.href);
+            if (song) return song;
+            if (!/\/album\//.test(el.href) && !/\/music-video\//.test(el.href)) {
+                const any = el.href.match(/\/(\d{7,12})(?:[/?#]|$)/);
+                if (any) return any[1];
+            }
+        }
+        // Album rows are div[data-testid="track-list-item"], not <li>. The play
+        // button is a sibling of the song link, so the ancestor walk never sees
+        // the href unless we read it off the row itself.
+        const testid = el.dataset?.testid;
+        if (testid === 'track-list-item' || testid === 'track-lockup' || testid === 'library-track') {
+            const rowSong = _songIdFromHref(el.querySelector?.('a[href*="/song/"]')?.href);
+            if (rowSong) return rowSong;
+        }
+        el = el.parentElement;
+    }
+    const row = e?.target?.closest?.('[data-testid="track-list-item"], [data-testid="track-lockup"], [data-testid="library-track"], li, article')
+        ?? e?.target?.parentElement;
+    return _songIdFromHref(row?.querySelector?.('a[href*="/song/"]')?.href);
+}
+
+function _takeWarmedSession(adamId) {
+    if (_nextAlacSession?.adamId === adamId) {
+        const sess = _nextAlacSession.sess;
+        _nextAlacSession = null;
+        console.log(`[Kapple Music Gapless] ✓ HIT — DirectPlay using pre-warmed ${sess.sessionId} codec=${sess.codec}`);
+        return sess;
+    }
+    if (_hoverSessions.has(adamId)) {
+        const entry = _hoverSessions.get(adamId);
+        if (entry && !entry.isVideo) {
+            _hoverSessions.delete(adamId);
+            console.log(`[Kapple Music Hover] ✓ HIT — DirectPlay using hover session ${entry.sess.sessionId} codec=${entry.sess.codec}`);
+            return entry.sess;
+        }
+    }
+    return null;
+}
 let _vlcLyricsFreezeTimer = null; // fires timeupdate at frozen pos while VLC paused (keeps karaoke at exact word)
 
 function _startLyricsFreeze(mkAudio) {
@@ -750,8 +860,75 @@ let _prevSb           = null;
 let _engineCaps       = { lossless: false, atmos: false };
 let _streamingQuality  = 'lossless'; // 'high-quality' | 'lossless' | 'hi-res-lossless'
 let _downloadsQuality  = 'lossless'; // same options, applied to export requests
-let _atmosEnabled     = true;        // preferred when _engineCaps.atmos is true
+let _atmosEnabled     = false;       // explicit Atmos preference; unset does not override Hi-Res
+let _atmosPrefSet     = false;       // true once prefs or the toggle set atmos-enabled
 let _losslessWaitDone = false;  // true after waitForLossless has timed out once — skip future waits
+let _speculativeOpenAbort = null;
+let _clickAtMs = 0;
+
+// Hi-Res ALAC wins over Atmos unless the user explicitly enabled Atmos.
+// When atmos-enabled is unset, Atmos is still used if the user is not asking
+// for Hi-Res priority.
+function _wantAtmos(isVideo = false) {
+    if (isVideo || !_engineCaps.atmos) return false;
+    if (_atmosPrefSet) return _atmosEnabled;
+    return _streamingQuality !== 'hi-res-lossless';
+}
+
+function _playbackCaps(isVideo = false) {
+    const lossless = !isVideo && _engineCaps.lossless && _streamingQuality !== 'high-quality';
+    return {
+        lossless,
+        hiRes: lossless && _streamingQuality === 'hi-res-lossless',
+        atmos: _wantAtmos(isVideo),
+        video: isVideo,
+    };
+}
+
+function _muteMKAudio() {
+    try {
+        const mkAudio = getMKAudio();
+        if (mkAudio && _nativeMutedSet) _nativeMutedSet.call(mkAudio, true);
+    } catch (_) {}
+}
+
+function _speculativeOpen(adamId) {
+    if (!adamId || _isVideoId(adamId)) return;
+    const mk = _mkInstance;
+    if (!mk) return;
+    if (_hoverSessions.has(adamId) || _hoverInflight.has(adamId)) return;
+    try { _speculativeOpenAbort?.abort(); } catch (_) {}
+    _speculativeOpenAbort = new AbortController();
+    const signal = _speculativeOpenAbort.signal;
+    _clickAtMs = Date.now();
+    _hoverInflight.add(adamId);
+    const sf = mk.storefrontId ?? 'us';
+    fetch(`${ENGINE}/api/v1/playback`, {
+        method:  'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal,
+        body: JSON.stringify({
+            assetId:    adamId,
+            storefront: sf,
+            capabilities: _playbackCaps(false),
+            clickedAt:  _clickAtMs,
+            token:          mk.developerToken ?? '',
+            mediaUserToken: getMUT(),
+        }),
+    }).then(async (sessResp) => {
+        if (!sessResp.ok || signal.aborted) return;
+        const sess = await sessResp.json();
+        if (signal.aborted) { deleteSession(sess.sessionId); return; }
+        if (_hoverSessions.size >= 4) {
+            const oldest = _hoverSessions.keys().next().value;
+            const { sess: old } = _hoverSessions.get(oldest);
+            deleteSession(old.sessionId);
+            _hoverSessions.delete(oldest);
+        }
+        _hoverSessions.set(adamId, { sess, isVideo: false });
+        console.log(`[Kapple Music] speculative open ${adamId} session=${sess.sessionId} codec=${sess.codec} ui_to_engine_ms=${Date.now() - _clickAtMs}`);
+    }).catch(() => {}).finally(() => { _hoverInflight.delete(adamId); });
+}
 let _snapshotEventId  = -1;     // SSE meta.id of the last engine.snapshot — drm events older than this are stale replays
 
 // ── DRM key system stub (prevents MKError mk-140 in Electron) ─────────────────
@@ -1095,6 +1272,7 @@ function unbridgeDuration() {
 
 let _sessionId      = null;
 let _currentAssetId = null;
+let _earlyVlcSession = null; // session already handed to libvlc before MusicKit created <audio>
 let _durationSec = 0;
 // Audio analysis for the current track (null = not yet fetched or unavailable).
 // Populated asynchronously after session open; used to refine gapless/crossfade timing.
@@ -1281,11 +1459,9 @@ function _showQualityPopup(anchorEl) {
         title  = 'Spatial Audio';
         detail = 'Dolby Atmos · Binaural';
     } else if (codec === 'alac') {
-        const hiRes = sampleRate > 48000 || bitDepth > 16;
-        const khz   = sampleRate ? `${(sampleRate / 1000).toFixed(sampleRate % 1000 ? 1 : 0)} kHz` : '';
-        const bits  = bitDepth && bitDepth > 16 ? `${bitDepth}-bit ` : '';
+        const hiRes = sampleRate > 48000;
         title  = hiRes ? 'Hi-Res Lossless' : 'Lossless';
-        detail = `${bits}${khz} ALAC`.trim();
+        detail = `${_fmtQualityDetail(sampleRate, bitDepth)} ALAC`.trim();
     }
 
     pop.innerHTML =
@@ -1304,34 +1480,33 @@ function _showQualityPopup(anchorEl) {
     pop.style.top  = top + 'px';
 }
 
+function _fmtKhz(sampleRate) {
+    if (!sampleRate) return '';
+    return `${(sampleRate / 1000).toFixed(sampleRate % 1000 ? 1 : 0)} kHz`;
+}
+
+function _fmtQualityDetail(sampleRate, bitDepth) {
+    const bits = bitDepth ? `${bitDepth}-bit` : '';
+    const khz  = _fmtKhz(sampleRate);
+    if (bits && khz) return `${bits} / ${khz}`;
+    return bits || khz;
+}
+
 function showQualityBadge(codec, sampleRate, bitDepth, spatialAudio) {
-    // When codec=null (session teardown / track change), schedule an optimistic
-    // lossless badge to appear 80 ms after DOM refresh settles. Firing synchronously
-    // here is too early — Apple Music's marquee DOM rebuild detaches any badge we
-    // insert during the transition animation. The timeout gives the slot time to
-    // re-attach before we insert. If a real session confirms the codec first, the
-    // timeout is a no-op.
-    if (codec === null && _engineCaps.lossless && _streamingQuality !== 'high-quality') {
-        const optSR = _qualityBadgeInfo.sampleRate ?? 44100;
-        const optBD = _qualityBadgeInfo.bitDepth   ?? 16;
-        setTimeout(() => {
-            if (_qualityBadgeInfo.codec === null) {
-                showQualityBadge('alac', optSR, optBD, null);
-            }
-        }, 80);
-    }
+    // Hide the previous track's badge immediately. Reusing the last sampleRate
+    // (or a hardcoded 44.1 kHz) would pin a stale rate across 44.1 → 96 → 192
+    // switches until the new engine session returns.
     _qualityBadgeInfo = { codec, sampleRate, bitDepth, spatialAudio };
     let badge = document.getElementById('kapple-quality-badge');
 
-    let color, isHiRes = false, isSpatial = false, label = '';
+    let color, isSpatial = false, label = '';
     if (spatialAudio === 'binaural-lossless' || spatialAudio === 'binaural') {
         color    = '#bf5af2';
         label    = 'SPATIAL AUDIO';
         isSpatial = true;
     } else if (codec === 'alac') {
-        isHiRes  = sampleRate > 48000 || bitDepth > 16;
         color    = '#30d158';
-        label    = isHiRes ? 'HI-RES' : '';
+        label    = _fmtQualityDetail(sampleRate, bitDepth);
     } else {
         if (badge) badge.style.display = 'none';
         document.getElementById('kapple-quality-popup')?.style && (document.getElementById('kapple-quality-popup').style.display = 'none');
@@ -1394,7 +1569,7 @@ function showQualityBadge(codec, sampleRate, bitDepth, spatialAudio) {
     if (isSpatial) {
         badge.innerHTML = `<span>${label}</span>`;
     } else {
-        badge.innerHTML = _losslessSVG;
+        badge.innerHTML = label ? `${_losslessSVG}<span>${label}</span>` : _losslessSVG;
     }
 
     badge.style.display = 'inline-flex';
@@ -1415,8 +1590,10 @@ function showQualityBadge(codec, sampleRate, bitDepth, spatialAudio) {
         if (spatialAudio === 'binaural-lossless' || spatialAudio === 'binaural')
             return { show: true, label: 'Spatial Audio', icon: false };
         if (codec === 'alac') {
-            const hi = sampleRate > 48000 || bitDepth > 16;
-            return { show: true, label: hi ? 'Hi-Res Lossless' : 'Lossless', icon: true };
+            const hi = sampleRate > 48000;
+            const detail = _fmtQualityDetail(sampleRate, bitDepth);
+            const tier = hi ? 'Hi-Res Lossless' : 'Lossless';
+            return { show: true, label: detail ? `${tier} · ${detail}` : tier, icon: true };
         }
         return { show: false };
     }
@@ -1435,7 +1612,7 @@ function showQualityBadge(codec, sampleRate, bitDepth, spatialAudio) {
         if (!_npBadge) return;
         const { show, label, icon } = _npContent();
         if (!show) { _npBadge.style.display = 'none'; _npBadgeLast = ''; return; }
-        const key = (icon ? '1' : '0') + label;
+        const key = (icon ? '1' : '0') + label + (_qualityBadgeInfo.sampleRate ?? '') + (_qualityBadgeInfo.bitDepth ?? '');
         const changed = key !== _npBadgeLast;
         if (changed) {
             _npBadge.innerHTML = (icon ? _losslessSVG : '') + `<span>${label}</span>`;
@@ -4145,15 +4322,13 @@ async function _hoverPrewarmById(adamId, isVideo = false) {
     _hoverInflight.add(adamId);
     try {
         const sf = mk.storefrontId ?? 'us';
-        const lossless = !isVideo && _engineCaps.lossless && _streamingQuality !== 'high-quality';
-        const atmos = !isVideo && _atmosEnabled && Boolean(_engineCaps.atmos);
         const sessResp = await fetch(`${ENGINE}/api/v1/playback`, {
             method:  'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 assetId:    adamId,
                 storefront: sf,
-                capabilities: { lossless, hiRes: lossless && _streamingQuality === 'hi-res-lossless', atmos, video: isVideo },
+                capabilities: _playbackCaps(isVideo),
                 ...(isVideo ? { mvMaxHeight: _mvMaxHeight } : {}),
                 token:          mk.developerToken ?? '',
                 mediaUserToken: getMUT(),
@@ -4179,7 +4354,7 @@ async function _hoverPrewarmById(adamId, isVideo = false) {
 
 // Pre-warm only when the pointer rests on an item: sweeping across a grid must not
 // open (and evict) an engine session for every song it passes.
-const HOVER_INTENT_MS = 350;
+const HOVER_INTENT_MS = 150;
 
 function _installHoverPrewarm() {
     let pendingId = null, timer = null;
@@ -4224,9 +4399,16 @@ async function _prewarmNextAlac() {
     if (!mk) return;
     const items = mk.queue?.items;
     const pos   = mk.queue?.position ?? -1;
-    if (!items || pos < 0 || pos + 1 >= items.length) return;
-    const nextItem   = items[pos + 1];
-    const nextAdamId = nextItem?.playParams?.catalogId
+    const cur = _sessionContainers[_sessionContainerIdx];
+    const containerNext = (cur && _sessionItemIdx >= 0 && _sessionItemIdx + 1 < cur.items.length)
+        ? cur.items[_sessionItemIdx + 1]
+        : null;
+    if (!containerNext && (!items || pos < 0 || pos + 1 >= items.length)) return;
+    const nextItem   = containerNext
+        ? (items ?? []).find(it => _extractItemId(it) === containerNext) ?? null
+        : items[pos + 1];
+    const nextAdamId = containerNext
+        ?? nextItem?.playParams?.catalogId
         ?? nextItem?.attributes?.playParams?.catalogId
         ?? nextItem?.id
         ?? nextItem?.playParams?.id
@@ -4234,7 +4416,7 @@ async function _prewarmNextAlac() {
     if (!nextAdamId) return;
     if (nextItem?.type === 'music-videos' || nextItem?.type === 'musicVideo' ||
         nextItem?.type === 'library-music-videos') return;
-    if (!_engineCaps.lossless || _streamingQuality === 'high-quality') return;
+    if ((!_engineCaps.lossless && !_wantAtmos()) || _streamingQuality === 'high-quality') return;
 
     const nextName = nextItem?.attributes?.name ?? nextAdamId;
     console.log(`[Kapple Music Gapless] opening session for "${nextName}" (${nextAdamId}) attempt=${_nextAlacRetries + 1}`);
@@ -4242,14 +4424,13 @@ async function _prewarmNextAlac() {
 
     try {
         const sf = mk.storefrontId ?? 'us';
-        const atmos = _atmosEnabled && Boolean(_engineCaps.atmos);
         const sessResp = await fetch(`${ENGINE}/api/v1/playback`, {
             method:  'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 assetId:    nextAdamId,
                 storefront: sf,
-                capabilities: { lossless: true, hiRes: _streamingQuality === 'hi-res-lossless', atmos, video: false },
+                capabilities: _playbackCaps(false),
                 token:          mk.developerToken ?? '',
                 mediaUserToken: getMUT(),
             }),
@@ -4265,12 +4446,17 @@ async function _prewarmNextAlac() {
         }
         const sess = await sessResp.json();
         const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
-        if (sess.codec !== 'alac') {
-            console.log(`[Kapple Music Gapless] skipped — engine returned ${sess.codec} (not lossless) in ${elapsed}s — will not retry`);
+        if (sess.codec !== 'alac' && sess.codec !== 'atmos' && sess.codec !== 'ec-3') {
+            console.log(`[Kapple Music Gapless] skipped — engine returned ${sess.codec} (not lossless/atmos) in ${elapsed}s — will not retry`);
             deleteSession(sess.sessionId);
             return;
         }
         _nextAlacSession = { adamId: nextAdamId, sess };
+        // Also warm the track after next so a double-skip still hits cache.
+        const afterId = (cur && _sessionItemIdx >= 0 && _sessionItemIdx + 2 < cur.items.length)
+            ? cur.items[_sessionItemIdx + 2]
+            : (items?.[pos + 2]?.playParams?.catalogId ?? items?.[pos + 2]?.attributes?.playParams?.catalogId ?? items?.[pos + 2]?.id);
+        if (afterId && afterId !== nextAdamId) _hoverPrewarmById(String(afterId), false);
         console.log(`[Kapple Music Gapless] session ready ${sess.sessionId} dur=${(sess.durationMs/1000).toFixed(1)}s in ${elapsed}s — kicking off disk cache download`);
         fetch(`${ENGINE}/api/v1/playback/${sess.sessionId}/precache`, { method: 'POST' })
             .then(_prewarmHandlePrecache)
@@ -4477,6 +4663,7 @@ function _resetPlaybackState() {
     deleteSession(_sessionId);
     _sessionId      = null;
     _currentAssetId = null;
+    _earlyVlcSession = null;
     _durationSec = 0;
     // Do NOT reset _losslessWaitDone here — it's a one-shot per DRM state change,
     // not per track. Resetting it would re-enable the 2.5 s wait on every skip.
@@ -4524,12 +4711,8 @@ async function _resolveSession(item, adamId, sf, mk) {
         body: JSON.stringify({
             assetId:    adamId,
             storefront: sf,
-            capabilities: {
-                lossless: losslessWanted,
-                hiRes:    losslessWanted && _streamingQuality === 'hi-res-lossless',
-                atmos:    !isVideo && _atmosEnabled && Boolean(_engineCaps.atmos),
-                video:    isVideo,
-            },
+            capabilities: _playbackCaps(isVideo),
+            clickedAt: _clickAtMs || Date.now(),
             mvMaxHeight:    _mvMaxHeight,
             token:          mk.developerToken ?? '',
             mediaUserToken: getMUT(),
@@ -4782,6 +4965,19 @@ async function _setupVLCPath(mkAudio, sess, adamId, ctrl, t0) {
     HTMLMediaElement.prototype.load.call(mkAudio);
     mkAudio.load = () => {};
 
+    _vlcLoading = true;
+    // Start libvlc immediately; control proxies below install while the engine
+    // attaches to the already-downloading cache file.
+    const vlcLoadP = (_earlyVlcSession && _earlyVlcSession === _sessionId)
+        ? Promise.resolve({ ok: true, text: async () => '' })
+        : fetch(`${ENGINE}/api/v1/vlc/load`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sessionId: _sessionId, assetId: adamId, startMs: 0 }),
+            signal: ctrl.signal,
+        });
+    _earlyVlcSession = null;
+
     _vlcPaused = false;
     _syncVLCControls();
     Object.defineProperty(mkAudio, 'paused', {
@@ -4887,13 +5083,7 @@ async function _setupVLCPath(mkAudio, sess, adamId, ctrl, t0) {
         _startLyricsFreeze(mkAudio);
     };
 
-    _vlcLoading = true;
-    const vlcResp = await fetch(`${ENGINE}/api/v1/vlc/load`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: _sessionId, assetId: adamId, startMs: 0 }),
-        signal: ctrl.signal,
-    });
+    const vlcResp = await vlcLoadP;
     if (!vlcResp.ok) throw new Error(`VLC load: ${await vlcResp.text()}`);
 
     // Every track opens unmuted at the remembered level. The player otherwise
@@ -4951,24 +5141,18 @@ async function _triggerDirectPlay(adamId, mk) {
         console.log(`[Kapple Music DirectPlay] skip ${adamId} — music video, deferring to NPIDF path`);
         return;
     }
-    const mkAudio = getMKAudio();
-    if (!mkAudio) return;
+    if (_directPlayAdamId && String(_directPlayAdamId) === String(adamId)) {
+        console.log(`[Kapple Music DirectPlay] already opening ${adamId} — ignoring duplicate start`);
+        return;
+    }
 
+    // Reset first: it clears _directPlayAdamId/_directPlayGen. Setting those
+    // before reset made NPIDF miss the fast path and reopen the same track.
+    _resetPlaybackState();
     const myGen = ++_generation;
     _directPlayGen    = myGen;
     _directPlayAdamId = adamId;
-    _resetPlaybackState();
     setPlayState(PLAY_STATE.OPENING, `direct:${adamId}`);
-
-    if (!mkAudio.paused && !mkAudio.ended) mkAudio.pause();
-    // The pause above goes through our MSE override which sets _msePaused=true.
-    // This is a programmatic track-switch pause, not a user pause — clear it so
-    // MK's subsequent play() call (after setQueue resolves) is not blocked.
-    _msePaused = false;
-    // Do NOT override mkAudio.load — MK needs to call load() to advance its internal state
-    // machine and fire NPIDF (which updates the UI). We let CDN go through up to _setupMSEPath,
-    // where we close the gate and replace the CDN src with our blob URL.
-    installPlayProxy(mkAudio);
 
     const sf = mk.storefrontId ?? 'us';
     const t0 = performance.now();
@@ -4981,37 +5165,86 @@ async function _triggerDirectPlay(adamId, mk) {
 
     try {
         const losslessWanted = _engineCaps.lossless && _streamingQuality !== 'high-quality';
-        const sessResp = await fetch(`${ENGINE}/api/v1/playback`, {
-            method:  'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                assetId:    adamId,
-                storefront: sf,
-                capabilities: { lossless: losslessWanted, hiRes: losslessWanted && _streamingQuality === 'hi-res-lossless', atmos: _atmosEnabled && Boolean(_engineCaps.atmos), video: false },
-                mvMaxHeight: _mvMaxHeight,
-                token:          mk.developerToken ?? '',
-                mediaUserToken: getMUT(),
-            }),
-        });
-        if (genStale(myGen)) return;
-        if (!sessResp.ok) {
-            console.error('[Kapple Music DirectPlay] Session error:', sessResp.status);
-            _directPlayAdamId = null;
-            setPlayState(PLAY_STATE.IDLE, 'direct:session-error');
-            return;
+        if (_nextAlacSession && _nextAlacSession.adamId !== adamId) {
+            deleteSession(_nextAlacSession.sess.sessionId);
+            _nextAlacSession = null;
         }
-        const sess = await sessResp.json();
+        let sess = _takeWarmedSession(adamId);
+        if (!sess) {
+            const sessResp = await fetch(`${ENGINE}/api/v1/playback`, {
+                method:  'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    assetId:    adamId,
+                    storefront: sf,
+                    capabilities: _playbackCaps(false),
+                    clickedAt: _clickAtMs || Date.now(),
+                    mvMaxHeight: _mvMaxHeight,
+                    token:          mk.developerToken ?? '',
+                    mediaUserToken: getMUT(),
+                }),
+            });
+            if (genStale(myGen)) return;
+            if (!sessResp.ok) {
+                console.error('[Kapple Music DirectPlay] Session error:', sessResp.status);
+                _directPlayAdamId = null;
+                setPlayState(PLAY_STATE.IDLE, 'direct:session-error');
+                return;
+            }
+            sess = await sessResp.json();
+        }
         if (genStale(myGen)) return;
 
-        // Only handle AAC (non-lossless, non-video) — let NPIDF handle other codecs.
-        if (sess.capabilities?.video || sess.codec !== 'aac') {
+        // libvlc plays to PipeWire, not through MusicKit's <audio> element.
+        // On the first click that element does not exist until setQueue finishes,
+        // so start VLC now and attach the dummy audio UI once MusicKit creates it.
+        if (sess.codec !== 'aac' && sess.sessionId) {
+            _sessionId = sess.sessionId;
+            _currentAssetId = adamId;
+            _earlyVlcSession = sess.sessionId;
+            _vlcLive = true;
+            fetch(`${ENGINE}/api/v1/vlc/load`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ sessionId: sess.sessionId, assetId: adamId, startMs: 0 }),
+            }).then(r => {
+                if (r.ok) console.log(`[Kapple Music DirectPlay] early VLC load ${adamId}`);
+            }).catch(() => {});
+            showQualityBadge(sess.codec, sess.sampleRate, sess.bitDepth, sess.spatialAudio);
+        }
+
+        // MusicKit may not have created the <audio> element until setQueue runs.
+        // Open the engine session first so that wait overlaps the Apple round-trip.
+        let mkAudio = getMKAudio();
+        if (!mkAudio) {
+            for (let i = 0; i < 100 && !mkAudio; i++) {
+                await new Promise(r => setTimeout(r, 50));
+                if (genStale(myGen)) return;
+                mkAudio = getMKAudio();
+            }
+        }
+        if (!mkAudio) {
+            console.warn(`[Kapple Music DirectPlay] no audio element for ${adamId} — deferring to NPIDF`);
+            _hoverSessions.set(adamId, { sess, isVideo: false });
             _directPlayAdamId = null;
-            deleteSession(sess.sessionId);
+            setPlayState(PLAY_STATE.IDLE, 'direct:no-audio');
+            return;
+        }
+        if (!mkAudio.paused && !mkAudio.ended) mkAudio.pause();
+        // The pause above goes through our MSE override which sets _msePaused=true.
+        // This is a programmatic track-switch pause, not a user pause — clear it so
+        // MK's subsequent play() call (after setQueue resolves) is not blocked.
+        _msePaused = false;
+        // Do NOT override mkAudio.load — MK needs to call load() to advance its internal state
+        // machine and fire NPIDF (which updates the UI). We let CDN go through up to _setupMSEPath,
+        // where we close the gate and replace the CDN src with our blob URL.
+        installPlayProxy(mkAudio);
+
+        // Music videos still wait for NPIDF so the session is opened with video=true.
+        if (sess.capabilities?.video) {
+            _directPlayAdamId = null;
+            _hoverSessions.set(adamId, { sess, isVideo: true });
             setPlayState(PLAY_STATE.IDLE, 'direct:codec-fallback');
-            // If NPIDF fired while _directPlayAdamId was set, handleTrackChange was short-
-            // circuited (returned early via _htcConfirmDirectPlay). For ALAC/MV tracks the
-            // VLC/MV path must take over — re-call handleTrackChange with the saved item
-            // so the correct path runs now that we know the codec is not AAC.
             if (_htcSkippedItem) {
                 const pendingItem = _htcSkippedItem;
                 _htcSkippedItem = null;
@@ -5019,6 +5252,30 @@ async function _triggerDirectPlay(adamId, mk) {
                     ?? pendingItem?.attributes?.playParams?.catalogId
                     ?? pendingItem?.id;
                 if (pendingId === adamId) handleTrackChange(pendingItem);
+            }
+            return;
+        }
+
+        // ALAC/Atmos start libvlc now. Waiting for NPIDF added a full MusicKit
+        // queue round-trip on every click and skip.
+        if (sess.codec !== 'aac') {
+            _sessionId      = sess.sessionId;
+            _durationSec    = (sess.durationMs ?? 0) / 1000;
+            _currentAssetId = adamId;
+            _videoCodec     = null;
+            _mvVideoHeights = [];
+            console.log(`[Kapple Music DirectPlay] Session ${_sessionId} codec=${sess.codec} sr=${sess.sampleRate} bd=${sess.bitDepth} dur=${_durationSec.toFixed(1)}s +${((performance.now()-t0)/1000).toFixed(2)}s`);
+            showQualityBadge(sess.codec, sess.sampleRate, sess.bitDepth, sess.spatialAudio);
+            bridgeDuration(mk, _durationSec);
+            _slInitForTrack(adamId);
+            _broadcastNowPlaying();
+            _allowCDNTransition = false;
+            _vlcLive = true;
+            _abortCtrl = new AbortController();
+            setPlayState(PLAY_STATE.STREAMING, `direct:alac:${adamId}`);
+            await _setupVLCPath(mkAudio, sess, adamId, _abortCtrl, t0);
+            if (!genStale(myGen) && !_nextAlacSession) {
+                _prewarmNextAlac().catch(() => {});
             }
             return;
         }
@@ -5065,11 +5322,12 @@ async function _triggerDirectPlay(adamId, mk) {
 
 // Returns true if a direct-play session is already active for this track (NPIDF arrived late).
 function _htcConfirmDirectPlay(htcAdamId) {
-    if (!_directPlayAdamId || _directPlayAdamId !== htcAdamId || _directPlayGen !== _generation) return false;
-    // Clear _directPlayAdamId only once _sessionId is set; if POST is still in
-    // flight, the play proxy needs _directPlayAdamId until _sessionId lands.
-    _directPlayGen    = 0;
-    if (_sessionId) _directPlayAdamId = null;
+    const want = _numericCatalogId(htcAdamId) || (htcAdamId != null ? String(htcAdamId) : '');
+    const have = _numericCatalogId(_directPlayAdamId) || (_directPlayAdamId != null ? String(_directPlayAdamId) : '');
+    if (!have || !want || have !== want) return false;
+    if (_directPlayGen && _directPlayGen !== _generation) return false;
+    // Keep the confirm flags until the next reset. Clearing them on the first
+    // NPIDF let a second track-change reopen the same song and restart VLC.
     _currentAssetId   = htcAdamId;
     if (_savedAacApiRestore)      { _savedAacApiRestore(); _savedAacApiRestore = null; }
     if (_savedGateTracingCleanup) { _savedGateTracingCleanup(); _savedGateTracingCleanup = null; }
@@ -5106,7 +5364,8 @@ async function handleTrackChange(mk) {
 
     _closeCDNGate(mk);
 
-    const _htcAdamId = item.playParams?.catalogId
+    const _htcAdamId = _numericCatalogId(item)
+        ?? item.playParams?.catalogId
         ?? item.attributes?.playParams?.catalogId
         ?? item.id
         ?? item.playParams?.id
@@ -5535,14 +5794,42 @@ async function _deepLinkOpen(mk, intent) {
 
     try {
         switch (type) {
-            case 'song':
-                await mk.setQueue({ song: id });
+            case 'song': {
+                const queueP = mk.setQueue({ song: id });
+                _triggerDirectPlay(id, mk);
+                await queueP;
                 await mk.play();
                 break;
-            case 'album':
-                await mk.setQueue({ album: id });
+            }
+            case 'album': {
+                const sfNow = mk.storefrontId ?? sf ?? 'in';
+                const tracksP = mk.api.music(`/v1/catalog/${sfNow}/albums/${encodeURIComponent(id)}/tracks`, { limit: 100 })
+                    .then(res => (res?.data?.data || []).map(t => t?.id).filter(tid => /^\d{7,12}$/.test(String(tid))))
+                    .catch(() => []);
+                const queueP = mk.setQueue({ album: id });
+                const firstFromQueue = queueP.then(() => {
+                    const first = mk.queue?.items?.[0];
+                    return first?.playParams?.catalogId
+                        ?? first?.attributes?.playParams?.catalogId
+                        ?? first?.id
+                        ?? null;
+                }).catch(() => null);
+                const cid = _numericCatalogId(await Promise.race([
+                    tracksP.then(ids => ids[0] || null),
+                    firstFromQueue,
+                ]));
+                if (cid) {
+                    _clickAtMs = Date.now();
+                    _triggerDirectPlay(cid, mk);
+                }
+                await queueP;
+                if (!_directPlayAdamId && !_sessionId) {
+                    const fallback = _numericCatalogId(mk.queue?.items?.[0]);
+                    if (fallback) _triggerDirectPlay(fallback, mk);
+                }
                 await mk.play();
                 break;
+            }
             case 'playlist':
                 await mk.setQueue({ playlist: id });
                 await mk.play();
@@ -6578,20 +6865,29 @@ async function setup() {
         if (snap?.capabilities) {
             _engineCaps = { lossless: !!(snap.capabilities.cbcs ?? snap.capabilities.alac ?? snap.capabilities.lossless), atmos: !!snap.capabilities.atmos };
             window._kappleLossless = _engineCaps.lossless && _streamingQuality !== 'high-quality';
+            window._kappleStreamingQuality = _streamingQuality;
+            window._kappleWantAtmos = _wantAtmos;
         }
         console.log(`[Kapple Music Engine] Engine ready — drm.session=${snap?.drm?.session ?? 'unknown'} lossless=${_engineCaps.lossless} gen=${gen} reason=${why} snapshotId=${_snapshotEventId}`);
     } catch (e) {
         console.warn('[Kapple Music Engine] Engine snapshot timeout:', e.message, '— continuing');
     }
 
-    // Push saved cache config to engine now that it's up; also load quality pref.
-    window.kappleBridge?.getPrefs().then(p => {
+    // Load quality prefs before the first click/skip. The previous fire-and-forget
+    // left _streamingQuality at the default "lossless", which capped ALAC at 48 kHz
+    // and allowed Atmos to win until the async prefs arrived.
+    try {
+        const p = await window.kappleBridge?.getPrefs() ?? {};
         if (p['streaming-quality']) _streamingQuality = p['streaming-quality'];
-        // lossless-enabled=false overrides streaming-quality → force AAC regardless.
         if (p['lossless-enabled'] === false) _streamingQuality = 'high-quality';
         if (p['downloads-quality']) _downloadsQuality  = p['downloads-quality'];
-        if (p['atmos-enabled'] !== undefined) _atmosEnabled = (p['atmos-enabled'] === true || p['atmos-enabled'] === 'true');
+        if (p['atmos-enabled'] !== undefined) {
+            _atmosPrefSet = true;
+            _atmosEnabled = (p['atmos-enabled'] === true || p['atmos-enabled'] === 'true');
+        }
         window._kappleLossless = _engineCaps.lossless && _streamingQuality !== 'high-quality';
+        window._kappleStreamingQuality = _streamingQuality;
+        window._kappleWantAtmos = _wantAtmos;
 
         const body = {};
         if (p.prewarmLimitMB  != null) body.prewarmLimitMB  = p.prewarmLimitMB;
@@ -6599,7 +6895,7 @@ async function setup() {
         if (p.persistTTLDays  != null) body.persistTTLDays  = p.persistTTLDays;
         if (Object.keys(body).length)
             fetch(`${ENGINE}/api/v1/cache/config`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => {});
-    }).catch(() => {});
+    } catch (_) {}
 
     // React to DRM state changes pushed over SSE (session lost, re-auth, lossless ready).
     // SSE events arrive as {meta:{id,generation,...}, payload:<DRMSnapshot>} — unwrap payload.
@@ -6619,6 +6915,8 @@ async function setup() {
         if (snap?.capabilities) {
             _engineCaps = { lossless: !!(snap.capabilities.cbcs ?? snap.capabilities.alac ?? snap.capabilities.lossless), atmos: !!snap.capabilities.atmos };
             window._kappleLossless = _engineCaps.lossless && _streamingQuality !== 'high-quality';
+            window._kappleStreamingQuality = _streamingQuality;
+            window._kappleWantAtmos = _wantAtmos;
         }
         console.log(`[Kapple Music Engine] DRM state → session=${sess} lossless=${_engineCaps.lossless}`);
 
@@ -6883,48 +7181,89 @@ async function setup() {
         _kappleInGotoTransition = true;
         console.log('[Kapple Music] _kappleGoto ci=', ci, 'ii=', ii, 'flat=', targetFlat);
 
-        // Stop the VLC poll first — it dispatches timeupdate events that cause MK's
-        // AudioPlayer to access its detached SourceBuffer (InvalidStateError) on
-        // every tick. Must stop before changeToMediaAtIndex so MK gets a clean run.
-        stopVLCPoll();
-
-        // Reset the audio element src to empty using the native setter so MK gets
-        // a clean HAVE_NOTHING state before changeToMediaAtIndex. The silent MediaSource
-        // URL (from VLC mode) has no data, so MK's internal state machine would wait
-        // forever for audio to be playable. Setting src='' fires 'emptied' cleanly
-        // (no 'error' event) so MK resets state without losing the queue context.
-        // We do NOT revoke _silentUrl here — the abort will happen in handleTrackChange.
-        const _gotoAudio = getMKAudio();
-        if (_gotoAudio && _nativeSrcSet) {
-            _nativeSrcSet.call(_gotoAudio, '');
-            HTMLMediaElement.prototype.load.call(_gotoAudio);
-        }
-        if (_gotoAudio) {
-            try { delete _gotoAudio.load;        } catch (_) {}
-            try { delete _gotoAudio.paused;      } catch (_) {}
-            try { delete _gotoAudio.currentTime; } catch (_) {}
-            try { delete _gotoAudio.volume;      } catch (_) {}
-            try { delete _gotoAudio.muted;       } catch (_) {}
-            try { delete _gotoAudio.pause;       } catch (_) {}
-            // Delete the play proxy so MK's internal audio.play() call during
-            // changeToMediaAtIndex uses native play. The VLC-mode proxy would
-            // dispatch 'playing' for the OLD track and call vlc/resume, causing
-            // MK's AudioPlayer to crash before nowPlayingItemDidChange fires.
-            try { delete _gotoAudio.play;        } catch (_) {}
-        }
-        // Allow handleTrackChange to reinstall the proxy for the next track.
-        _proxyInstalled = false;
-        // Clear VLC mode so the mk.play()/mk.pause() overrides use MSE paths during
-        // the transition. While in VLC mode, mk.play() calls vlc/resume for the OLD
-        // track, which prevents MK's changeToMediaAtIndex from advancing the queue.
-        _vlcMode = false;
-
         // MPRIS pre-update: find target item in current MK queue by song ID.
         const targetSongId = _sessionContainers[ci]?.items[ii];
         const targetItem = targetSongId
             ? (mk.queue?.items ?? []).find(it => _extractItemId(it) === targetSongId)
             : null;
         if (targetItem) sendMprisMetadata(targetItem);
+
+        // Apply the destination immediately so a second skip does not reuse the
+        // previous index while NPIDF is still in flight.
+        _sessionContainerIdx = ci;
+        _sessionItemIdx = ii;
+
+        // A song-row click already started DirectPlay. Tearing the audio element
+        // down here and opening the same track again is the old slow click path.
+        const directAlreadyOwns = _directPlayOwns(targetSongId);
+        if (directAlreadyOwns) {
+            console.log('[Kapple Music] _kappleGoto — DirectPlay already owns', targetSongId);
+            // Keep the VLC engine and DirectPlay session. MusicKit still needs a
+            // clean audio element or changeToMediaAtIndex never fires NPIDF and
+            // the now-playing UI stays on the previous song.
+            stopVLCPoll();
+            const _gotoAudio = getMKAudio();
+            if (_gotoAudio && _nativeSrcSet) {
+                _nativeSrcSet.call(_gotoAudio, '');
+                HTMLMediaElement.prototype.load.call(_gotoAudio);
+            }
+            if (_gotoAudio) {
+                try { delete _gotoAudio.load;        } catch (_) {}
+                try { delete _gotoAudio.paused;      } catch (_) {}
+                try { delete _gotoAudio.currentTime; } catch (_) {}
+                try { delete _gotoAudio.volume;      } catch (_) {}
+                try { delete _gotoAudio.muted;       } catch (_) {}
+                try { delete _gotoAudio.pause;       } catch (_) {}
+                try { delete _gotoAudio.play;        } catch (_) {}
+            }
+            _proxyInstalled = false;
+            _vlcMode = false;
+            _allowCDNTransition = true;
+        } else {
+            // Stop the VLC poll first — it dispatches timeupdate events that cause MK's
+            // AudioPlayer to access its detached SourceBuffer (InvalidStateError) on
+            // every tick. Must stop before changeToMediaAtIndex so MK gets a clean run.
+            stopVLCPoll();
+
+            // Reset the audio element src to empty using the native setter so MK gets
+            // a clean HAVE_NOTHING state before changeToMediaAtIndex. The silent MediaSource
+            // URL (from VLC mode) has no data, so MK's internal state machine would wait
+            // forever for audio to be playable. Setting src='' fires 'emptied' cleanly
+            // (no 'error' event) so MK resets state without losing the queue context.
+            // We do NOT revoke _silentUrl here — the abort will happen in handleTrackChange.
+            const _gotoAudio = getMKAudio();
+            if (_gotoAudio && _nativeSrcSet) {
+                _nativeSrcSet.call(_gotoAudio, '');
+                HTMLMediaElement.prototype.load.call(_gotoAudio);
+            }
+            if (_gotoAudio) {
+                try { delete _gotoAudio.load;        } catch (_) {}
+                try { delete _gotoAudio.paused;      } catch (_) {}
+                try { delete _gotoAudio.currentTime; } catch (_) {}
+                try { delete _gotoAudio.volume;      } catch (_) {}
+                try { delete _gotoAudio.muted;       } catch (_) {}
+                try { delete _gotoAudio.pause;       } catch (_) {}
+                // Delete the play proxy so MK's internal audio.play() call during
+                // changeToMediaAtIndex uses native play. The VLC-mode proxy would
+                // dispatch 'playing' for the OLD track and call vlc/resume, causing
+                // MK's AudioPlayer to crash before nowPlayingItemDidChange fires.
+                try { delete _gotoAudio.play;        } catch (_) {}
+            }
+            // Allow handleTrackChange to reinstall the proxy for the next track.
+            _proxyInstalled = false;
+            // Clear VLC mode so the mk.play()/mk.pause() overrides use MSE paths during
+            // the transition. While in VLC mode, mk.play() calls vlc/resume for the OLD
+            // track, which prevents MK's changeToMediaAtIndex from advancing the queue.
+            _vlcMode = false;
+
+            // Open the next session and start audio immediately. changeToMediaAtIndex
+            // still updates MusicKit/UI, but skip latency no longer waits for NPIDF.
+            if (targetSongId && /^\d{7,12}$/.test(String(targetSongId)) && !_isVideoId(targetSongId)) {
+                if (!_clickAtMs) _clickAtMs = Date.now();
+                _directPlayPromise = _triggerDirectPlay(String(targetSongId), mk);
+                _directPlayPromise.catch(() => {});
+            }
+        }
 
         // Safety valve: if NPIDF never fires (ctmi failed silently), reset NPIDF state after 6s.
         // _kappleAdvancing itself is released right after ctmi below, so this only cleans up
@@ -7015,6 +7354,18 @@ async function setup() {
             }
         }
 
+        // DirectPlay kept VLC running through the MusicKit queue change. Put the
+        // dummy audio element and poll back into VLC mode so the UI clock stays live.
+        if (directAlreadyOwns && _vlcLive) {
+            const resumeAudio = getMKAudio();
+            if (resumeAudio) {
+                _vlcMode = true;
+                window._kappleVlcMode = true;
+                installPlayProxy(resumeAudio);
+                startVLCPoll(resumeAudio);
+            }
+        }
+
         // ctmi has been sent — release the advancing lock immediately so rapid prev/next
         // clicks aren't swallowed. The NPIDF filter (_kappleGotoTarget) and session-state
         // tracking (_kappleNavInternal, _kapplePendingCI/II) continue independently.
@@ -7030,6 +7381,7 @@ async function setup() {
     // manual=false → auto-advance (respects repeat-one: restarts same track)
     // manual=true  → explicit user skip (always advances past current track)
     async function _kappleNext(manual = false) {
+        _syncQueueContainer(mk);
         const repeat = mk.repeatMode ?? 0; // 0=none, 1=one, 2=all
         const ci = _sessionContainerIdx, ii = _sessionItemIdx;
         const cur = _sessionContainers[ci];
@@ -7079,6 +7431,7 @@ async function setup() {
     }
 
     async function _kapplePrev() {
+        _syncQueueContainer(mk);
         const ci = _sessionContainerIdx, ii = _sessionItemIdx;
         const cur = _sessionContainers[ci];
         if (ci < 0 || !cur) {
@@ -7470,39 +7823,11 @@ async function setup() {
             let aacSetQueueDesc = null;
             let _domWalkIsMV = false;
             try {
-                let el = e.target;
-                // If the click originates from inside a vertical video card, mark as MV now
-                // before the full walk so the URL fallback below skips the song path.
                 if (e.target?.closest?.('[class*="vertical-video"]')) _domWalkIsMV = true;
-                for (let depth = 0; depth < 12 && el; depth++) {
-                    // Library song IDs carry an "a." prefix — strip before testing.
-                    const did = el.dataset?.id || el.dataset?.contentId || el.dataset?.songId;
-                    if (did) {
-                        const numId = did.startsWith('a.') ? did.slice(2) : did;
-                        if (/^\d{7,12}$/.test(numId)) {
-                            aacCatalogId = numId;
-                            if (_domWalkIsMV) {
-                                _itemTypes.set(aacCatalogId, 'music-videos');
-                                aacSetQueueDesc = { musicVideo: aacCatalogId };
-                            }
-                            break;
-                        }
-                    }
-                    if (el.tagName === 'A' && el.href) {
-                        const mvM = el.href.match(/\/music-video\/[^/]+\/(\d{7,12})(?:[/?#]|$)/);
-                        if (mvM) {
-                            aacCatalogId = mvM[1];
-                            _itemTypes.set(aacCatalogId, 'music-videos');
-                            aacSetQueueDesc = { musicVideo: aacCatalogId };
-                            break;
-                        }
-                        const m = el.href.match(/\/(\d{7,12})(?:[/?#]|$)/);
-                        if (m) { aacCatalogId = m[1]; break; }
-                    }
-                    if (el.className && typeof el.className === 'string' && el.className.includes('vertical-video')) {
-                        _domWalkIsMV = true;
-                    }
-                    el = el.parentElement;
+                aacCatalogId = _catalogIdFromClick(e);
+                if (aacCatalogId && (_domWalkIsMV || e.target?.closest?.('a[href*="/music-video/"]'))) {
+                    _itemTypes.set(aacCatalogId, 'music-videos');
+                    aacSetQueueDesc = { musicVideo: aacCatalogId };
                 }
             } catch (_) {}
             // Fallback: derive setQueue descriptor from the page URL when DOM walk misses.
@@ -7543,6 +7868,7 @@ async function setup() {
             // Fast-path: start engine session immediately without waiting for NPIDF.
             // Store the promise so the setQueue wrapper can await it before calling MK's
             // setQueue — this ensures MSE has claimed mkAudio before MK touches it.
+            console.log('[Kapple Music AAC-GATE] catalogId=' + (aacCatalogId || 'not-found'));
             _directPlayPromise = aacCatalogId ? _triggerDirectPlay(aacCatalogId, mk) : null;
             if (_directPlayPromise) _directPlayPromise.catch(() => {});
             if (_DEBUG) console.log('[Kapple Music click] external play in AAC mode — opening CDN gate'
@@ -7916,22 +8242,7 @@ async function setup() {
             // (which otherwise stall on a network fetch for the full playlist).
             _pendingExternalClickCatalogId = null; _pendingExternalClickQueueIdx = -1;
             try {
-                let el = e.target;
-                for (let depth = 0; depth < 12 && el; depth++) {
-                    // data-id or data-content-id attributes. Library song IDs carry an "a." prefix
-                    // (e.g. "a.264849919") — strip it before testing so they aren't silently missed.
-                    const did = el.dataset?.id || el.dataset?.contentId || el.dataset?.songId;
-                    if (did) {
-                        const numId = did.startsWith('a.') ? did.slice(2) : did;
-                        if (/^\d{7,12}$/.test(numId)) { _pendingExternalClickCatalogId = numId; break; }
-                    }
-                    // href on anchor containing a numeric song ID
-                    if (el.tagName === 'A' && el.href) {
-                        const m = el.href.match(/\/(\d{7,12})(?:[/?#]|$)/);
-                        if (m) { _pendingExternalClickCatalogId = m[1]; break; }
-                    }
-                    el = el.parentElement;
-                }
+                _pendingExternalClickCatalogId = _catalogIdFromClick(e);
             } catch (_) {}
             // Capture the queue index of the clicked track at click time — before setQueue
             // reshuffles mk.queue.items. This is the JS equivalent of CURRENT_CONTAINER_INDEX
@@ -7978,7 +8289,13 @@ async function setup() {
                 + ' catalogId=' + (_pendingExternalClickCatalogId || 'not-found')
                 + (_pendingPlaylistId ? ' playlist=' + _pendingPlaylistId + ' (pre-fetching)' : ''));
             _allowCDNTransition = true;
-            if (_nativeMutedSet) _nativeMutedSet.call(getMKAudio(), true);
+            _muteMKAudio();
+            console.log('[Kapple Music VLC-GATE] catalogId=' + (_pendingExternalClickCatalogId || 'not-found'));
+            if (_pendingExternalClickCatalogId) {
+                _clickAtMs = Date.now();
+                _directPlayPromise = _triggerDirectPlay(_pendingExternalClickCatalogId, mk);
+                _directPlayPromise.catch(() => {});
+            }
             _ourBlobUrl = null;
 
             // ── MK API + audio-element instrumentation during CDN gate window ──────
@@ -8104,6 +8421,49 @@ async function setup() {
                 if (clickId) {
                     if (_vlcGotoById(clickId)) return;
                     console.log('[Kapple Music VLC] setQueue(' + Object.keys(desc ?? {}).join('/') + ') → passthrough (id=' + clickId + ' not in queue)');
+                }
+                // Click already started DirectPlay for this song. The old teardown
+                // path stopped VLC and deleted the session, then waited for NPIDF —
+                // that is why skip (same queue) was fast and clicking a new song was not.
+                const ownedId = clickId || (desc?.url && desc?.startWith?.id ? _normalizeStartId(desc) : null);
+                if (ownedId && _directPlayOwns(ownedId)) {
+                    console.log('[Kapple Music VLC] setQueue — DirectPlay owns', ownedId, '— keeping session');
+                    if (_mkApiSaved) {
+                        mk.play = _mkApiSaved.play;
+                        mk.setQueue = _mkApiSaved.setQueue;
+                        mk.changeToMediaAtIndex = _mkApiSaved.changeToMediaAtIndex;
+                        _mkApiSaved = null;
+                    }
+                    _allowCDNTransition = true;
+                    const albumUrlId = typeof desc?.url === 'string'
+                        ? desc.url.match(/\/album\/[^/?#]+\/(\d{6,})/)?.[1]
+                        : null;
+                    // Seed the album from the visible track list so skip/next and
+                    // the MusicKit queue have every song. A one-song queue made
+                    // the first click play, then left skip and later row clicks
+                    // stuck on the original now-playing item.
+                    const pageIds = [...document.querySelectorAll('[data-testid="track-list-item"] a[href*="/song/"]')]
+                        .map(a => _songIdFromHref(a.href))
+                        .filter(Boolean);
+                    const seedIds = pageIds.includes(ownedId) ? pageIds : [ownedId];
+                    const gotoP = _ownedGoto(seedIds, ownedId, 'vlc/click-owned', null);
+                    if (seedIds.length < 2 && albumUrlId && mk.api?.music) {
+                        mk.api.music(`/v1/catalog/${mk.storefrontId}/albums/${encodeURIComponent(albumUrlId)}/tracks`, { limit: 100 })
+                            .then(res => res?.data?.data || [])
+                            .catch(() => [])
+                            .then(items => {
+                                const trackIds = items.map(item => item?.id).filter(id => id && /^\d{6,}$/.test(id));
+                                if (!trackIds.includes(ownedId) || trackIds.length < 2) return;
+                                const ci = _sessionContainers.findIndex(c => c.items.length === 1 && c.items[0] === ownedId);
+                                if (ci < 0) return;
+                                _sessionContainers[ci] = { items: trackIds };
+                                if (_sessionContainerIdx === ci) {
+                                    _sessionItemIdx = Math.max(0, trackIds.indexOf(ownedId));
+                                }
+                                console.log('[Kapple Music VLC] expanded click queue to', trackIds.length, 'album tracks');
+                            });
+                    }
+                    return gotoP;
                 }
                 // Can't resolve to a specific track. Tear VLC down BEFORE letting MK run
                 // setQueue — otherwise VLC keeps playing while MK rebuilds the queue,
@@ -8254,7 +8614,11 @@ async function setup() {
     // fetches the next batch asynchronously), sync them into the active container so
     // _kappleNext and gapless pre-warm see the full list immediately.
     mk.addEventListener('queueItemsDidChange', () => {
-        const activeCur = _sessionContainers[_sessionContainerIdx];
+        let activeCur = _sessionContainers[_sessionContainerIdx];
+        if (!activeCur) {
+            _syncQueueContainer(mk);
+            activeCur = _sessionContainers[_sessionContainerIdx];
+        }
         if (!activeCur) return;
         const mkLive = mk.queue?.items ?? [];
         _recordItemTypes(mkLive);
@@ -10265,8 +10629,9 @@ window.kappleGetQueueInfo = function () {
             false));
         aqBody.appendChild(sqRow);
 
-        const atmosOn = _atmosEnabled && Boolean(_engineCaps.atmos);
+        const atmosOn = _wantAtmos();
         const atmosToggle = _kappleIOSToggle(atmosOn, v => {
+            _atmosPrefSet = true;
             _atmosEnabled = v;
             window.kappleBridge?.setTweak('atmos-enabled', v);
         });
@@ -11681,7 +12046,7 @@ ${EMBED_LI} .contextual-menu-item__option-text::before { content:'Download'; fon
             Language:         navigator.language || 'en-US',
             Capabilities: {
                 Lossless:        isLossless,
-                Atmos:           _atmosEnabled && Boolean(_engineCaps.atmos),
+                Atmos:           _wantAtmos(),
                 Video:           info.type === 'video',
                 Playlist:        info.type === 'playlist',
                 LibraryPlaylist: !!(info.isLibrary),

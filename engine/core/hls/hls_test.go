@@ -179,6 +179,71 @@ func TestSelectByCodec_Match(t *testing.T) {
 	}
 }
 
+func TestSelectALAC_AlacMaxFilters192k(t *testing.T) {
+	t.Parallel()
+	m := &Master{Variants: []Variant{
+		{URL: "alac192", Bandwidth: 5624725, Codecs: "alac", SampleRate: 192000, BitDepth: 24},
+		{URL: "alac96", Bandwidth: 2800000, Codecs: "alac", SampleRate: 96000, BitDepth: 24},
+		{URL: "alac48", Bandwidth: 1914604, Codecs: "alac", SampleRate: 48000, BitDepth: 24},
+		{URL: "aac", Bandwidth: 256000, Codecs: "mp4a.40.2"},
+	}}
+	url, sr, bd := m.SelectALAC(96000)
+	if url != "alac96" || sr != 96000 || bd != 24 {
+		t.Errorf("alac-max 96000: got %s %d/%d want alac96 96000/24", url, sr, bd)
+	}
+	url, sr, bd = m.SelectALAC(0)
+	if url != "alac192" || sr != 192000 {
+		t.Errorf("no cap: got %s %d want alac192 192000", url, sr)
+	}
+	url, sr, bd = m.SelectALAC(192000)
+	if url != "alac192" || sr != 192000 || bd != 24 {
+		t.Errorf("alac-max 192000: got %s %d/%d want alac192 192000/24", url, sr, bd)
+	}
+}
+
+func TestSelectALAC_AlacMax192kPicksHighestNativeTier(t *testing.T) {
+	t.Parallel()
+	only96 := &Master{Variants: []Variant{
+		{URL: "alac96", Bandwidth: 2800000, Codecs: "alac", SampleRate: 96000, BitDepth: 24},
+		{URL: "alac48", Bandwidth: 1914604, Codecs: "alac", SampleRate: 48000, BitDepth: 24},
+		{URL: "alac44", Bandwidth: 1411000, Codecs: "alac", SampleRate: 44100, BitDepth: 16},
+	}}
+	url, sr, bd := only96.SelectALAC(192000)
+	if url != "alac96" || sr != 96000 || bd != 24 {
+		t.Errorf("96 kHz ceiling: got %s %d/%d want alac96 96000/24", url, sr, bd)
+	}
+
+	only48 := &Master{Variants: []Variant{
+		{URL: "alac48", Bandwidth: 1914604, Codecs: "alac", SampleRate: 48000, BitDepth: 24},
+		{URL: "alac44", Bandwidth: 1411000, Codecs: "alac", SampleRate: 44100, BitDepth: 16},
+	}}
+	url, sr, bd = only48.SelectALAC(192000)
+	if url != "alac48" || sr != 48000 || bd != 24 {
+		t.Errorf("48 kHz ceiling: got %s %d/%d want alac48 48000/24", url, sr, bd)
+	}
+
+	only44 := &Master{Variants: []Variant{
+		{URL: "alac44", Bandwidth: 1411000, Codecs: "alac", SampleRate: 44100, BitDepth: 16},
+	}}
+	url, sr, bd = only44.SelectALAC(192000)
+	if url != "alac44" || sr != 44100 || bd != 16 {
+		t.Errorf("44.1 kHz ceiling: got %s %d/%d want alac44 44100/16", url, sr, bd)
+	}
+}
+
+func TestSelectALAC_FallsBackBelowCapWhen96kMissing(t *testing.T) {
+	t.Parallel()
+	// American Idiot's catalog enhancedHls currently offers 192 kHz and 48 kHz ALAC.
+	m := &Master{Variants: []Variant{
+		{URL: "alac192", Bandwidth: 5624725, Codecs: "alac", AudioGroup: "audio-alac-stereo-192000-24"},
+		{URL: "alac48", Bandwidth: 1914604, Codecs: "alac", AudioGroup: "audio-alac-stereo-48000-24"},
+	}}
+	url, sr, bd := m.SelectALAC(96000)
+	if url != "alac48" || sr != 48000 || bd != 24 {
+		t.Errorf("got %s %d/%d want alac48 48000/24", url, sr, bd)
+	}
+}
+
 func TestSelectByCodec_NoMatch(t *testing.T) {
 	t.Parallel()
 	m := &Master{Variants: []Variant{

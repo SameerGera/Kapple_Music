@@ -90,9 +90,12 @@ func main() {
 	aacstream.WarmCache()
 	if apiPort > 0 {
 		srv := NewAPIServer(apiPort, ServerConfig{
-			DRMBinaryPath:   Config.DRMBinaryPath,
-			DRMBaseDir:      Config.DRMBaseDir,
-			ExportFloorKbps: Config.ExportThrottleFloorKbps,
+			DRMBinaryPath:     Config.DRMBinaryPath,
+			DRMBaseDir:        Config.DRMBaseDir,
+			ExportFloorKbps:   Config.ExportThrottleFloorKbps,
+			AlacMax:           Config.AlacMax,
+			GetM3u8FromDevice: Config.GetM3u8FromDevice,
+			GetM3u8Mode:       Config.GetM3u8Mode,
 		})
 		if err := srv.Start(); err != nil {
 			slog.Error("API server failed to start", "err", err)

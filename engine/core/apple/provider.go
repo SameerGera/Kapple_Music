@@ -40,7 +40,16 @@ import (
 // A 30s timeout guards against a hung Apple server blocking engine.Open
 // indefinitely.  Requests also carry the caller's context, so explicit
 // cancellation still works before the 30s deadline.
-var webplaybackClient = &http.Client{Timeout: 30 * time.Second}
+var webplaybackClient = &http.Client{
+	Timeout: 30 * time.Second,
+	Transport: &http.Transport{
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
+		ForceAttemptHTTP2:   true,
+	},
+}
 
 // AssetFlavor identifies the DRM family and bitrate of a webplayback asset.
 // The naming convention is "<id>:<enc><bitrate>" where enc is:
@@ -69,6 +78,10 @@ type AccountTokenSource interface {
 	// Called once per subDownload attempt; errors fall back to web MusicKit tokens.
 	GetMusicToken(ctx context.Context) (devToken, musicToken string, err error)
 
+	// GetHLSURL returns the device-authenticated HLS master for adamID.
+	// Used when config.yaml sets get-m3u8-from-device.
+	GetHLSURL(ctx context.Context, adamID string) (string, error)
+
 	// GetProgressiveMVURL fetches a progressive video URL and associated
 	// downloadKey (base64 FairPlay token; empty if not available) for the given
 	// adamID through the wrapper's native Android StoreKit auth (port 40020).
@@ -91,13 +104,61 @@ type AccountTokenSource interface {
 // from the DRM backend instead of web MusicKit tokens — fixing auth on
 // play.music.apple.com/subDownload.
 func NewProviderWithCBCS(dialer fairplay.CBCSDialer, acct AccountTokenSource) media.Provider {
-	return &appleMusicProvider{lp: fairplay.New(), cbcsDialer: dialer, acct: acct}
+	return &appleMusicProvider{lp: fairplay.New(), cbcsDialer: dialer, acct: acct, songs: map[string]cachedSong{}}
+}
+
+// PlaybackConfig is the subset of config.yaml that affects stream selection.
+type PlaybackConfig struct {
+	AlacMax           int
+	GetM3u8FromDevice bool
+	GetM3u8Mode       string // "hires" | "all"
+}
+
+// ConfigurePlayback applies config.yaml playback fields to a provider created
+// by NewProviderWithCBCS. Unknown provider types are ignored.
+func ConfigurePlayback(p media.Provider, cfg PlaybackConfig) {
+	if ap, ok := p.(*appleMusicProvider); ok {
+		ap.cfg = cfg
+	}
+}
+
+type cachedSong struct {
+	resp *ampapi.SongResp
+	exp  time.Time
 }
 
 type appleMusicProvider struct {
 	lp         fairplay.LicenseProvider
 	cbcsDialer fairplay.CBCSDialer // nil = CBCS disabled
 	acct       AccountTokenSource  // nil = use web MusicKit tokens for subDownload
+	cfg        PlaybackConfig
+
+	songMu sync.Mutex
+	songs  map[string]cachedSong
+}
+
+const songCacheTTL = 2 * time.Minute
+
+func (p *appleMusicProvider) songResp(ctx context.Context, storefront, id, language, token string) (*ampapi.SongResp, error) {
+	key := storefront + ":" + id + ":" + language
+	p.songMu.Lock()
+	if c, ok := p.songs[key]; ok && time.Now().Before(c.exp) {
+		resp := c.resp
+		p.songMu.Unlock()
+		return resp, nil
+	}
+	p.songMu.Unlock()
+	resp, err := ampapi.GetSongRespContext(ctx, storefront, id, language, token)
+	if err != nil {
+		return nil, err
+	}
+	p.songMu.Lock()
+	if p.songs == nil {
+		p.songs = map[string]cachedSong{}
+	}
+	p.songs[key] = cachedSong{resp: resp, exp: time.Now().Add(songCacheTTL)}
+	p.songMu.Unlock()
+	return resp, nil
 }
 
 func (p *appleMusicProvider) Open(ctx context.Context, req media.OpenRequest) (*media.Session, error) {
@@ -120,7 +181,9 @@ func (p *appleMusicProvider) openSong(ctx context.Context, req media.OpenRequest
 	}
 	tr := tracer.FromContext(ctx)
 	tr.RecordCatalogFetchStart()
-	song, err := ampapi.GetSongRespContext(ctx, req.Storefront, req.AssetID, req.Language, token)
+	tCatalog := time.Now()
+	song, err := p.songResp(ctx, req.Storefront, req.AssetID, req.Language, token)
+	catalogMs := time.Since(tCatalog).Milliseconds()
 	tr.RecordCatalogFetchEnd()
 	if err != nil || len(song.Data) == 0 {
 		return nil, fmt.Errorf("song %s not found in %s: %w", req.AssetID, req.Storefront, err)
@@ -132,24 +195,23 @@ func (p *appleMusicProvider) openSong(ctx context.Context, req media.OpenRequest
 	}
 
 	traits := traitSet(a.AudioTraits)
-	var codec pipeline.Codec
-	var hlsFilter string
-	var sr, bd int
-
-	switch {
-	case req.Atmos && traits["atmos"]:
-		codec, hlsFilter = pipeline.CodecAtmos, "ec-3"
-	case req.Lossless && req.HiRes && traits["hi-res-lossless"]:
-		codec, hlsFilter = pipeline.CodecALAC, "alac"
+	codec, hlsFilter, sr, bd := selectSongCodec(req, traits)
+	if codec == pipeline.CodecALAC && req.HiRes {
 		sr, bd = extractALACQuality(a.AudioTraits)
-	case req.Lossless && traits["lossless"]:
-		codec, hlsFilter = pipeline.CodecALAC, "alac"
-		sr, bd = 44100, 16
-	default:
-		codec, hlsFilter = pipeline.CodecAAC, "mp4a.40.2"
+	}
+
+	alacMax := req.AlacMax
+	if alacMax <= 0 {
+		alacMax = p.cfg.AlacMax
+	}
+	if codec == pipeline.CodecALAC && !req.HiRes {
+		if alacMax <= 0 || alacMax > 48000 {
+			alacMax = 48000
+		}
 	}
 
 	var playlistURL string
+	tManifest := time.Now()
 	if codec == pipeline.CodecAAC {
 		// Standard AAC content (256 kbps) is CTR-encrypted in the webplayback
 		// API's "28:ctrp256" asset.  Those media playlists carry
@@ -162,15 +224,30 @@ func (p *appleMusicProvider) openSong(ctx context.Context, req media.OpenRequest
 			return nil, fmt.Errorf("webplayback AAC asset: %w", err)
 		}
 	} else {
-		master, err := hls.OpenMaster(ctx, a.ExtendedAssetUrls.EnhancedHls)
+		masterURL := p.songMasterURL(ctx, req, a.ExtendedAssetUrls.EnhancedHls)
+		master, err := hls.OpenMaster(ctx, masterURL)
 		if err != nil {
 			return nil, fmt.Errorf("open master playlist: %w", err)
 		}
-		playlistURL = master.SelectByCodec(hlsFilter)
+		if codec == pipeline.CodecALAC {
+			var gotRate, gotDepth int
+			playlistURL, gotRate, gotDepth = master.SelectALAC(alacMax)
+			if gotRate > 0 {
+				sr = gotRate
+			}
+			if gotDepth > 0 {
+				bd = gotDepth
+			}
+		} else {
+			playlistURL = master.SelectByCodec(hlsFilter)
+		}
 		if playlistURL == "" {
 			return nil, fmt.Errorf("no HLS variant matching codec %q", hlsFilter)
 		}
 	}
+	manifestMs := time.Since(tManifest).Milliseconds()
+	log.Printf("[playback] open asset=%s codec=%s sr=%d bd=%d alacMax=%d catalog_ms=%d manifest_ms=%d",
+		req.AssetID, codec, sr, bd, alacMax, catalogMs, manifestMs)
 
 	lp := p.lp
 	assetID, mut := req.AssetID, req.MUT
@@ -712,6 +789,21 @@ func (p *appleMusicProvider) webplaybackAssetURL(ctx context.Context, adamID, to
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+// selectSongCodec picks Atmos only when the caller asked for it. Hi-Res ALAC
+// wins whenever HiRes is set and the track carries the trait.
+func selectSongCodec(req media.OpenRequest, traits map[string]bool) (codec pipeline.Codec, hlsFilter string, sr, bd int) {
+	switch {
+	case req.Atmos && traits["atmos"]:
+		return pipeline.CodecAtmos, "ec-3", 0, 0
+	case req.Lossless && req.HiRes && traits["hi-res-lossless"]:
+		return pipeline.CodecALAC, "alac", 96000, 24
+	case req.Lossless && traits["lossless"]:
+		return pipeline.CodecALAC, "alac", 44100, 16
+	default:
+		return pipeline.CodecAAC, "mp4a.40.2", 0, 0
+	}
+}
+
 func traitSet(traits []string) map[string]bool {
 	m := make(map[string]bool, len(traits))
 	for _, t := range traits {
@@ -727,11 +819,36 @@ func extractALACQuality(traits []string) (sampleRate, bitDepth int) {
 			fmt.Sscanf(parts[len(parts)-2], "%d", &sampleRate)
 			fmt.Sscanf(parts[len(parts)-1], "%d", &bitDepth)
 			if sampleRate > 0 && bitDepth > 0 {
+				if sampleRate < 1000 {
+					sampleRate *= 1000
+				}
 				return
 			}
 		}
 	}
 	return 96000, 24
+}
+
+// songMasterURL prefers the device HLS master when config asks for it.
+// Catalog enhancedHls already carries 48/96/192 kHz ALAC on many albums; the
+// device endpoint is tried first so a storefront that omits a rate still gets
+// the native ladder. Failures fall back to enhancedHls.
+func (p *appleMusicProvider) songMasterURL(ctx context.Context, req media.OpenRequest, enhanced string) string {
+	if !p.cfg.GetM3u8FromDevice || p.acct == nil {
+		return enhanced
+	}
+	mode := strings.ToLower(p.cfg.GetM3u8Mode)
+	if mode == "hires" && !req.HiRes {
+		return enhanced
+	}
+	url, err := p.acct.GetHLSURL(ctx, req.AssetID)
+	if err != nil || url == "" {
+		if err != nil {
+			log.Printf("[playback] device m3u8 asset=%s: %v — using catalog enhancedHls", req.AssetID, err)
+		}
+		return enhanced
+	}
+	return url
 }
 
 func fmtArtwork(template string, size int) string {

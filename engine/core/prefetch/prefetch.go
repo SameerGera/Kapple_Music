@@ -118,6 +118,26 @@ type ContextPayload struct {
 	CurrentIndex int         `json:"currentIndex"`
 	Tracks       []TrackItem `json:"tracks"`
 	Lossless     bool        `json:"lossless"` // true when the renderer has lossless DRM + quality pref
+	HiRes        bool        `json:"hiRes"`
+	Atmos        bool        `json:"atmos"`
+	AlacMax      int         `json:"alacMax,omitempty"`
+}
+
+// Quality is the capability set a pre-warmed session was opened with.
+// TakePreWarmed only hands a session to a play request with the same flags.
+type Quality struct {
+	Lossless bool
+	HiRes    bool
+	Atmos    bool
+	AlacMax  int
+}
+
+func (q Quality) equal(o Quality) bool {
+	return q.Lossless == o.Lossless && q.HiRes == o.HiRes && q.Atmos == o.Atmos && q.AlacMax == o.AlacMax
+}
+
+func (p ContextPayload) quality() Quality {
+	return Quality{Lossless: p.Lossless, HiRes: p.HiRes, Atmos: p.Atmos, AlacMax: p.AlacMax}
 }
 
 // Phase describes the lifecycle state of a warm job.
@@ -244,7 +264,7 @@ type workItem struct {
 	track      TrackItem
 	token      string
 	mut        string
-	lossless   bool
+	quality    Quality
 	ctx        context.Context
 	baseScore  float64   // computed once at Submit time via scoreTrack
 	enqueuedAt time.Time // for aging calculation
@@ -350,7 +370,7 @@ func (q *workQueue) depth() int {
 type preWarmedEntry struct {
 	sessionID string
 	expiresAt time.Time
-	lossless  bool                 // true when the session was opened with Lossless=true
+	quality   Quality
 	req       playback.OpenRequest // stored so we can re-warm on expiry
 }
 
@@ -573,13 +593,14 @@ func (s *Scheduler) Submit(payload ContextPayload) string {
 	s.emit(Event{Kind: EventJobStarted, JobID: job.ID, Generation: gen, Total: len(tracks)})
 
 	now := time.Now()
+	q := payload.quality()
 	for _, t := range tracks {
 		evicted := s.wq.push(&workItem{
 			job:        job,
 			track:      t,
 			token:      tok,
 			mut:        mut,
-			lossless:   payload.Lossless,
+			quality:    q,
 			ctx:        ctx,
 			baseScore:  scoreTrack(t),
 			enqueuedAt: now,
@@ -618,12 +639,12 @@ func (s *Scheduler) Cancel(id string) bool {
 }
 
 // TakePreWarmed returns and removes the pre-opened session ID for assetID
-// when its quality tier (lossless vs. AAC) matches the caller's request,
-// allowing real playback to skip the webplayback API round-trip (~1–3 s).
-// Returns ("", false) if no matching session exists or it has expired.
-// A mismatched-quality or expired entry is released and a background re-warm
-// is kicked off so subsequent requests benefit from a fresh session.
-func (s *Scheduler) TakePreWarmed(assetID string, lossless bool) (sessionID string, ok bool) {
+// when its quality flags (Lossless / HiRes / Atmos / AlacMax) match the
+// caller's request, allowing real playback to skip the catalog + manifest
+// round-trip. Returns ("", false) if no matching session exists or it has
+// expired. A mismatched-quality or expired entry is released and a background
+// re-warm is kicked off so subsequent requests benefit from a fresh session.
+func (s *Scheduler) TakePreWarmed(assetID string, want Quality) (sessionID string, ok bool) {
 	s.mu.Lock()
 	entry, found := s.preWarmed[assetID]
 	if found {
@@ -640,14 +661,16 @@ func (s *Scheduler) TakePreWarmed(assetID string, lossless bool) (sessionID stri
 		}
 		return "", false
 	}
-	if entry.lossless != lossless {
-		// Quality mismatch — release this session; the caller will open fresh.
-		// Re-warm with the correct quality so the next request can benefit.
+	if !entry.quality.equal(want) {
+		// Quality mismatch — never serve a 44.1 kHz pre-warm to a Hi-Res play.
 		if s.pm != nil {
 			s.pm.Release(entry.sessionID)
 			newEntry := entry
-			newEntry.lossless = lossless
-			newEntry.req.Lossless = lossless
+			newEntry.quality = want
+			newEntry.req.Lossless = want.Lossless
+			newEntry.req.HiRes = want.HiRes
+			newEntry.req.Atmos = want.Atmos
+			newEntry.req.AlacMax = want.AlacMax
 			go s.rewarm(newEntry)
 		}
 		return "", false
@@ -679,8 +702,13 @@ func (s *Scheduler) rewarm(entry preWarmedEntry) {
 		s.preWarmed[entry.req.AssetID] = preWarmedEntry{
 			sessionID: sess.ID,
 			expiresAt: time.Now().Add(preWarmTTL),
-			lossless:  entry.req.Lossless, // must match req, or TakePreWarmed mismatches forever
-			req:       entry.req,
+			quality: Quality{
+				Lossless: entry.req.Lossless,
+				HiRes:    entry.req.HiRes,
+				Atmos:    entry.req.Atmos,
+				AlacMax:  entry.req.AlacMax,
+			},
+			req: entry.req,
 		}
 	} else {
 		s.pm.Release(sess.ID)
@@ -859,7 +887,10 @@ func (s *Scheduler) warm(item *workItem) {
 			Storefront: sf,
 			Token:      item.token,
 			MUT:        item.mut,
-			Lossless:   item.lossless,
+			Lossless:   item.quality.Lossless,
+			HiRes:      item.quality.HiRes,
+			Atmos:      item.quality.Atmos,
+			AlacMax:    item.quality.AlacMax,
 			Private:    true,
 		})
 		if err != nil {
@@ -887,11 +918,14 @@ func (s *Scheduler) warm(item *workItem) {
 		s.preWarmed[item.track.AssetID] = preWarmedEntry{
 			sessionID: sess.ID,
 			expiresAt: time.Now().Add(preWarmTTL),
-			lossless:  item.lossless,
+			quality:   item.quality,
 			req: playback.OpenRequest{
 				AssetID:    item.track.AssetID,
 				Storefront: sf,
-				Lossless:   item.lossless,
+				Lossless:   item.quality.Lossless,
+				HiRes:      item.quality.HiRes,
+				Atmos:      item.quality.Atmos,
+				AlacMax:    item.quality.AlacMax,
 			},
 		}
 		s.mu.Unlock()

@@ -87,14 +87,21 @@ test('late NPIDF still confirms direct play after _sessionId arrives, and showMo
         _savedAacApiRestore: null,
         _savedGateTracingCleanup: null,
         _externalPlayGateTimer: null,
+        _numericCatalogId: (v) => {
+            if (v == null) return null;
+            const raw = String(v);
+            const stripped = raw.startsWith('a.') ? raw.slice(2) : raw;
+            return /^\d{7,12}$/.test(stripped) ? stripped : null;
+        },
         console: { log() {} },
     };
     vm.createContext(ctx);
     vm.runInContext(confirmSrc, ctx);
 
     assert.equal(ctx._htcConfirmDirectPlay('6839623927'), true, 'late NPIDF must confirm direct play when _sessionId arrived first');
-    assert.equal(ctx._directPlayAdamId, null, '_directPlayAdamId cleared once NPIDF consumes it with live session');
-    assert.equal(ctx._directPlayGen, 0);
+    assert.equal(ctx._directPlayAdamId, '6839623927', 'confirm flags stay set so a second NPIDF cannot reopen the same track');
+    assert.equal(ctx._directPlayGen, 7);
+    assert.equal(ctx._htcConfirmDirectPlay('6839623927'), true, 'second NPIDF for the same DirectPlay track still confirms');
 
     // Verify _inGotoWindow includes live active MSE stream guard.
     const setupSrc = extractSlice(PB, 'const _inGotoWindow =', 'const _isSpuriousDialog =');
