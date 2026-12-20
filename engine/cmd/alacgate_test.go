@@ -37,10 +37,10 @@ func expectDone(t *testing.T, ch <-chan error, what string) {
 func TestALACGate_BackgroundParksUntilForegroundHasStartBytes(t *testing.T) {
 	g := newALACGate()
 	var bgBuf, fgBuf bytes.Buffer
-	bg := g.writer(context.Background(), "bg", &bgBuf).(*gatedWriter)
-	fg := g.writer(context.Background(), "fg", &fgBuf).(*gatedWriter)
+	bg := g.writer(context.Background(), audioCacheKey{"bg", "alac"}, &bgBuf).(*gatedWriter)
+	fg := g.writer(context.Background(), audioCacheKey{"fg", "alac"}, &fgBuf).(*gatedWriter)
 
-	g.Foreground("fg", true)
+	g.Foreground(audioCacheKey{"fg", "alac"}, true)
 	parked := writeAsync(bg, 10)
 	expectBlocked(t, parked, "background")
 
@@ -57,38 +57,64 @@ func TestALACGate_BackgroundParksUntilForegroundHasStartBytes(t *testing.T) {
 
 func TestALACGate_DoneReleases(t *testing.T) {
 	g := newALACGate()
-	bg := g.writer(context.Background(), "bg", &bytes.Buffer{}).(*gatedWriter)
-	g.Foreground("fg", true)
+	bg := g.writer(context.Background(), audioCacheKey{"bg", "alac"}, &bytes.Buffer{}).(*gatedWriter)
+	g.Foreground(audioCacheKey{"fg", "alac"}, true)
 	parked := writeAsync(bg, 1)
 	expectBlocked(t, parked, "background")
 
-	g.done("someone-else") // only the foreground's end releases
+	g.done(audioCacheKey{"someone-else", "alac"}) // only the foreground's end releases
 	expectBlocked(t, parked, "background after unrelated done")
 
-	g.done("fg")
+	g.done(audioCacheKey{"fg", "alac"})
 	expectDone(t, parked, "background after foreground done")
 }
 
 func TestALACGate_NoHoldNeverParks(t *testing.T) {
 	g := newALACGate()
-	bg := g.writer(context.Background(), "bg", &bytes.Buffer{}).(*gatedWriter)
-	g.Foreground("fg", false) // already cached or well advanced
+	bg := g.writer(context.Background(), audioCacheKey{"bg", "alac"}, &bytes.Buffer{}).(*gatedWriter)
+	g.Foreground(audioCacheKey{"fg", "alac"}, false) // already cached or well advanced
 	expectDone(t, writeAsync(bg, 1), "background with no hold")
+}
+
+func TestALACGatePrioritizesExistingWriterForForegroundAsset(t *testing.T) {
+	g := newALACGate()
+	ctx := context.Background()
+	asset := "track"
+	previousSession := g.writer(ctx, audioCacheKey{asset, "alac"}, &bytes.Buffer{}).(*gatedWriter)
+	differentCodec := g.writer(ctx, audioCacheKey{asset, "aac"}, &bytes.Buffer{}).(*gatedWriter)
+	foregroundKey := audioCacheKey{asset, "alac"}
+	g.Foreground(foregroundKey, true)
+	defer g.done(foregroundKey)
+
+	parked := writeAsync(differentCodec, 1)
+	expectBlocked(t, parked, "different codec")
+	expectDone(t, writeAsync(previousSession, alacStartBytes), "writer from previous playback session")
+	expectDone(t, parked, "different codec after release")
 }
 
 func TestALACGate_NewForegroundSupersedes(t *testing.T) {
 	g := newALACGate()
-	a := g.writer(context.Background(), "a", &bytes.Buffer{}).(*gatedWriter)
-	g.Foreground("a", true)
-	g.Foreground("b", true) // the user moved on before a got its bytes
-	expectBlocked(t, writeAsync(a, 1), "former foreground")
+	first := audioCacheKey{"a", "alac"}
+	next := audioCacheKey{"b", "alac"}
+	a := g.writer(context.Background(), first, &bytes.Buffer{}).(*gatedWriter)
+	b := g.writer(context.Background(), next, &bytes.Buffer{}).(*gatedWriter)
+	g.Foreground(first, true)
+	prewarm := writeAsync(b, 1)
+	expectBlocked(t, prewarm, "prewarm")
+
+	g.Foreground(next, true)
+	expectDone(t, prewarm, "new foreground")
+	former := writeAsync(a, 1)
+	expectBlocked(t, former, "former foreground")
+	g.done(next)
+	expectDone(t, former, "former foreground after release")
 }
 
 func TestALACGate_ContextCancelUnparks(t *testing.T) {
 	g := newALACGate()
 	ctx, cancel := context.WithCancel(context.Background())
-	bg := g.writer(ctx, "bg", &bytes.Buffer{}).(*gatedWriter)
-	g.Foreground("fg", true)
+	bg := g.writer(ctx, audioCacheKey{"bg", "alac"}, &bytes.Buffer{}).(*gatedWriter)
+	g.Foreground(audioCacheKey{"fg", "alac"}, true)
 	parked := writeAsync(bg, 1)
 	expectBlocked(t, parked, "background")
 	cancel()
@@ -105,9 +131,9 @@ func TestALACGate_ContextCancelUnparks(t *testing.T) {
 func TestALACGate_NilIsTransparent(t *testing.T) {
 	var g *alacGate
 	var buf bytes.Buffer
-	g.Foreground("x", true)
-	g.done("x")
-	w := g.writer(context.Background(), "x", &buf)
+	g.Foreground(audioCacheKey{"x", "alac"}, true)
+	g.done(audioCacheKey{"x", "alac"})
+	w := g.writer(context.Background(), audioCacheKey{"x", "alac"}, &buf)
 	if _, err := w.Write([]byte("ok")); err != nil || buf.String() != "ok" {
 		t.Fatalf("nil gate altered the write: %q, %v", buf.String(), err)
 	}

@@ -21,9 +21,15 @@ const (
 	alacHoldMax    = 15 * time.Second
 )
 
+// Playback sessions for the same asset and codec share a cache writer.
+type audioCacheKey struct {
+	assetID string
+	codec   string
+}
+
 type alacGate struct {
 	mu   sync.Mutex
-	fg   string        // session whose download the player is waiting on
+	fg   audioCacheKey // cache writer the player is waiting on
 	held bool          // background writers park while true
 	wake chan struct{} // closed when held goes false; non-nil while held
 	seen int64         // bytes the foreground session has written since Foreground
@@ -32,17 +38,19 @@ type alacGate struct {
 
 func newALACGate() *alacGate { return &alacGate{} }
 
-// Foreground marks id as the download the player is waiting on. With hold set, every
-// other session's writer parks until id has written alacStartBytes, ends, or alacHoldMax
+// Foreground marks key as the download the player is waiting on. With hold set, every
+// other writer parks until key has written alacStartBytes, ends, or alacHoldMax
 // elapses. A nil gate does nothing.
-func (g *alacGate) Foreground(id string, hold bool) {
+func (g *alacGate) Foreground(key audioCacheKey, hold bool) {
 	if g == nil {
 		return
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.fg, g.seen = id, 0
+	g.fg, g.seen = key, 0
 	g.gen++
+	// Wake parked writers so one promoted to foreground can recheck its priority.
+	g.setHeldLocked(false)
 	g.setHeldLocked(hold)
 	if hold {
 		gen := g.gen
@@ -68,24 +76,24 @@ func (g *alacGate) setHeldLocked(h bool) {
 	}
 }
 
-// done is called when id's download ends, successfully or not: a foreground that
+// done is called when a download ends, successfully or not: a foreground that
 // finished or failed must not keep the others parked.
-func (g *alacGate) done(id string) {
+func (g *alacGate) done(key audioCacheKey) {
 	if g == nil {
 		return
 	}
 	g.mu.Lock()
-	if id == g.fg {
+	if key == g.fg {
 		g.setHeldLocked(false)
 	}
 	g.mu.Unlock()
 }
 
 // wait blocks a non-foreground writer while the gate is held.
-func (g *alacGate) wait(ctx context.Context, id string) error {
+func (g *alacGate) wait(ctx context.Context, key audioCacheKey) error {
 	for {
 		g.mu.Lock()
-		if !g.held || id == g.fg {
+		if !g.held || key == g.fg {
 			g.mu.Unlock()
 			return nil
 		}
@@ -99,9 +107,9 @@ func (g *alacGate) wait(ctx context.Context, id string) error {
 	}
 }
 
-func (g *alacGate) wrote(id string, n int) {
+func (g *alacGate) wrote(key audioCacheKey, n int) {
 	g.mu.Lock()
-	if id == g.fg && g.held {
+	if key == g.fg && g.held {
 		g.seen += int64(n)
 		if g.seen >= alacStartBytes {
 			g.setHeldLocked(false)
@@ -110,28 +118,28 @@ func (g *alacGate) wrote(id string, n int) {
 	g.mu.Unlock()
 }
 
-// writer wraps w so writes for session id take part in the gate.
-func (g *alacGate) writer(ctx context.Context, id string, w io.Writer) io.Writer {
+// writer wraps w so writes for a cache entry take part in the gate.
+func (g *alacGate) writer(ctx context.Context, key audioCacheKey, w io.Writer) io.Writer {
 	if g == nil {
 		return w
 	}
-	return &gatedWriter{g: g, ctx: ctx, id: id, w: w}
+	return &gatedWriter{g: g, ctx: ctx, key: key, w: w}
 }
 
 type gatedWriter struct {
 	g   *alacGate
 	ctx context.Context
-	id  string
+	key audioCacheKey
 	w   io.Writer
 }
 
 func (gw *gatedWriter) Write(p []byte) (int, error) {
-	if err := gw.g.wait(gw.ctx, gw.id); err != nil {
+	if err := gw.g.wait(gw.ctx, gw.key); err != nil {
 		return 0, err
 	}
 	n, err := gw.w.Write(p)
 	if n > 0 {
-		gw.g.wrote(gw.id, n)
+		gw.g.wrote(gw.key, n)
 	}
 	return n, err
 }

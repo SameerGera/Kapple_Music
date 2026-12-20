@@ -1,26 +1,111 @@
 package main
 
 import (
+	"context"
 	"sync"
 	"testing"
 )
 
 func TestVLCGate(t *testing.T) {
 	var g vlcGate
-	if g.owns("") || g.owns("a") {
+	if g.seekIfOwner("", func() {}) || g.seekIfOwner("a", func() {}) {
 		t.Fatal("fresh gate must own nothing")
 	}
-	g.set("a")
-	if !g.owns("a") || g.owns("b") || g.owns("") {
+	first, firstCtx := g.beginLoad(context.Background(), func() {})
+	attached, err := g.loadIfCurrent(firstCtx, first, "a", func() error { return nil })
+	if err != nil || !attached {
+		t.Fatalf("current load: attached=%v err=%v", attached, err)
+	}
+	if !g.seekIfOwner("a", func() {}) || g.seekIfOwner("b", func() {}) || g.seekIfOwner("", func() {}) {
 		t.Fatal("only the current session may drive the player")
 	}
-	g.set("b")
-	if g.owns("a") {
+	second, secondCtx := g.beginLoad(context.Background(), func() {})
+	attached, err = g.loadIfCurrent(secondCtx, second, "b", func() error { return nil })
+	if err != nil || !attached {
+		t.Fatalf("newer load: attached=%v err=%v", attached, err)
+	}
+	if g.seekIfOwner("a", func() {}) {
 		t.Fatal("a superseded session must be rejected")
 	}
-	g.clear()
-	if g.owns("b") {
+	stopped := false
+	g.stop(func() { stopped = true })
+	if !stopped {
+		t.Fatal("stop callback was not called")
+	}
+	if g.seekIfOwner("b", func() {}) {
 		t.Fatal("cleared gate must own nothing")
+	}
+}
+
+func TestVLCGateRejectsSupersededPendingLoad(t *testing.T) {
+	var g vlcGate
+	pending, pendingCtx := g.beginLoad(context.Background(), func() {})
+	current, currentCtx := g.beginLoad(context.Background(), func() {})
+	if pendingCtx.Err() != context.Canceled {
+		t.Fatal("superseded load is still waiting for data")
+	}
+	g.finishLoad(pending, func() { t.Fatal("stale load released current foreground priority") })
+	if currentCtx.Err() != nil {
+		t.Fatal("finishing a superseded load canceled the current load")
+	}
+
+	called := false
+	attached, err := g.loadIfCurrent(pendingCtx, pending, "old", func() error {
+		called = true
+		return nil
+	})
+	if err != nil || attached || called {
+		t.Fatalf("stale load attached=%v called=%v err=%v", attached, called, err)
+	}
+	if g.seekIfOwner("old", func() {}) {
+		t.Fatal("stale load must not take ownership")
+	}
+
+	g.stop(func() {})
+	if currentCtx.Err() != context.Canceled {
+		t.Fatal("stopped load is still waiting for data")
+	}
+	attached, err = g.loadIfCurrent(currentCtx, current, "stopped", func() error {
+		called = true
+		return nil
+	})
+	if err != nil || attached || called {
+		t.Fatalf("load invalidated by stop attached=%v called=%v err=%v", attached, called, err)
+	}
+}
+
+func TestVLCGateDoesNotDispatchStaleSeek(t *testing.T) {
+	var g vlcGate
+	first, firstCtx := g.beginLoad(context.Background(), func() {})
+	if attached, err := g.loadIfCurrent(firstCtx, first, "previous", func() error { return nil }); err != nil || !attached {
+		t.Fatalf("first load: attached=%v err=%v", attached, err)
+	}
+	canceledRequest, cancel := context.WithCancel(context.Background())
+	pending, pendingCtx := g.beginLoad(canceledRequest, func() {})
+	if !g.seekIfOwner("previous", func() {}) {
+		t.Fatal("playing session lost ownership while replacement was prebuffering")
+	}
+	cancel()
+	if attached, err := g.loadIfCurrent(pendingCtx, pending, "next", func() error {
+		t.Fatal("canceled load reached the player")
+		return nil
+	}); err != context.Canceled || attached {
+		t.Fatalf("canceled load: attached=%v err=%v", attached, err)
+	}
+	g.finishLoad(pending, func() {})
+	if !g.seekIfOwner("previous", func() {}) {
+		t.Fatal("playing session lost ownership after prebuffering was canceled")
+	}
+	second, secondCtx := g.beginLoad(context.Background(), func() {})
+	if attached, err := g.loadIfCurrent(secondCtx, second, "next", func() error { return nil }); err != nil || !attached {
+		t.Fatalf("replacement load: attached=%v err=%v", attached, err)
+	}
+	if g.seekIfOwner("previous", func() { t.Fatal("seek touched the replacement track") }) {
+		t.Fatal("previous session regained ownership")
+	}
+	called := false
+	if !g.seekIfOwner("next", func() { called = true }) || !called {
+		t.Fatal("current session's seek was not dispatched")
 	}
 }
 
@@ -29,8 +114,8 @@ func TestVLCGateConcurrent(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := 0; i < 50; i++ {
 		wg.Add(2)
-		go func() { defer wg.Done(); g.set("x") }()
-		go func() { defer wg.Done(); _ = g.owns("x") }()
+		go func() { defer wg.Done(); g.beginLoad(context.Background(), func() {}) }()
+		go func() { defer wg.Done(); _ = g.seekIfOwner("x", func() {}) }()
 	}
 	wg.Wait()
 }

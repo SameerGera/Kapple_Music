@@ -17,6 +17,7 @@
 package diskcache
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -573,6 +574,36 @@ func (sr *StreamingReader) Size() int64 {
 		return sr.sw.written
 	}
 	return -1
+}
+
+// WaitForBytes blocks until the streaming writer has supplied at least n bytes,
+// the stream has completed, or ctx is cancelled. VLC may otherwise begin decoding
+// as soon as the first MP4 chunk arrives and then repeatedly run dry while the
+// foreground download catches up, which produces an audible sputter at track start.
+func (sr *StreamingReader) WaitForBytes(ctx context.Context, n int64) error {
+	sr.sw.mu.Lock()
+	defer sr.sw.mu.Unlock()
+
+	stopCancel := context.AfterFunc(ctx, func() {
+		sr.sw.mu.Lock()
+		sr.sw.cond.Broadcast()
+		sr.sw.mu.Unlock()
+	})
+	defer stopCancel()
+
+	for sr.sw.written < n && !sr.sw.done && !sr.aborted && ctx.Err() == nil {
+		sr.sw.cond.Wait()
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if sr.aborted {
+		return ErrReaderAborted
+	}
+	if sr.sw.writeErr != nil {
+		return sr.sw.writeErr
+	}
+	return nil
 }
 
 // Abort unblocks any pending Read; subsequent Reads return ErrReaderAborted.
