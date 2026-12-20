@@ -22,6 +22,7 @@ type Player struct {
 	lastURL string
 	volume  int            // 0-200; default 100
 	loadGen int            // incremented on each Load; goroutines compare to detect staleness
+	seekGen uint64         // incremented on each SetTime so rapid seeks cancel prior pollers
 	cur     *callbackMedia // non-nil while a LoadSource media is attached
 }
 
@@ -32,15 +33,14 @@ func New() (*Player, error) {
 }
 
 func newPlayer(applicationName, applicationID string) (*Player, error) {
-	// Low caching keeps localhost/callback starts snappy. PipeWire still owns
+	// Moderate buffering avoids underruns on 96/192 kHz ALAC and PipeWire
+	// sample-rate switches without stalling track start. PipeWire still owns
 	// the output rate; we do not pass --audio-resampler or a forced sample rate.
 	vlcArgs := []string{
-		"--file-caching=150",
-		"--network-caching=150",
-		"--live-caching=150",
-		"--disc-caching=150",
-		"--clock-jitter=0",
-		"--clock-synchro=0",
+		"--file-caching=500",
+		"--network-caching=1000",
+		"--live-caching=500",
+		"--disc-caching=300",
 	}
 	cArgs := make([]*C.char, len(vlcArgs))
 	for i, a := range vlcArgs {
@@ -131,20 +131,25 @@ func (p *Player) LoadSource(src Source) error {
 // detachLocked stops playback and frees the current callback source, if any.
 // Abort runs first so a Read blocked on an in-progress download returns and
 // libvlc_media_player_stop can join the input thread. The media is detached so
-// nothing can re-invoke the open callback on a released source.
+// nothing can re-invoke the open callback on a released source, and HTTP media
+// is also stopped cleanly before replacement.
 func (p *Player) detachLocked() {
-	if p.cur == nil {
-		return
+	if p.cur != nil {
+		p.cur.src.Abort()
 	}
-	p.cur.src.Abort()
-	C.libvlc_media_player_stop(p.mp)
-	C.libvlc_media_player_set_media(p.mp, nil)
-	p.cur.release()
-	p.cur = nil
+	if p.mp != nil {
+		C.libvlc_media_player_stop(p.mp)
+		C.libvlc_media_player_set_media(p.mp, nil)
+	}
+	if p.cur != nil {
+		p.cur.release()
+		p.cur = nil
+	}
 }
 
 func (p *Player) playLocked() error {
 	p.loadGen++
+	p.seekGen++
 	if ret := C.libvlc_media_player_play(p.mp); ret != 0 {
 		return fmt.Errorf("vlc: play failed (ret %d)", int(ret))
 	}
@@ -170,8 +175,8 @@ func (p *Player) Volume() (int, bool) {
 
 // SetTime seeks within the currently loaded media to posMs milliseconds.
 // If VLC is already playing the call is synchronous (instant disk-cache seek).
-// If VLC is still opening (e.g. right after Load), it polls up to 5 s for the
-// playing state before applying — so it is safe to call immediately after Load.
+// If VLC is still opening (e.g. right after Load), it polls up to 10 s for the
+// playing state before applying — newer seeks supersede older pending ones.
 func (p *Player) SetTime(posMs int64) {
 	if posMs < 0 {
 		return
@@ -181,18 +186,15 @@ func (p *Player) SetTime(posMs int64) {
 		p.mu.Unlock()
 		return
 	}
+	p.seekGen++
+	mySeekGen := p.seekGen
+	myGen := p.loadGen
 	state := C.libvlc_media_player_get_state(p.mp)
-	p.mu.Unlock()
 	if state == C.libvlc_Playing || state == C.libvlc_Paused {
-		p.mu.Lock()
-		if p.mp != nil {
-			C.libvlc_media_player_set_time(p.mp, C.libvlc_time_t(posMs))
-		}
+		C.libvlc_media_player_set_time(p.mp, C.libvlc_time_t(posMs))
 		p.mu.Unlock()
 		return
 	}
-	p.mu.Lock()
-	myGen := p.loadGen
 	p.mu.Unlock()
 	go func() {
 		// 10s deadline — throttled CPUs take longer to open the HLS stream
@@ -200,9 +202,9 @@ func (p *Player) SetTime(posMs int64) {
 		for time.Now().Before(deadline) {
 			time.Sleep(100 * time.Millisecond)
 			p.mu.Lock()
-			if p.loadGen != myGen {
+			if p.loadGen != myGen || p.seekGen != mySeekGen {
 				p.mu.Unlock()
-				return // track changed or player closed — drop seek
+				return // track changed, newer seek issued, or player closed — drop seek
 			}
 			if p.mp == nil {
 				p.mu.Unlock()

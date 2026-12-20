@@ -120,6 +120,57 @@ func TestVLCGateConcurrent(t *testing.T) {
 	wg.Wait()
 }
 
+func TestVLCGateBeginLoadNotBlockedByLoad(t *testing.T) {
+	var g vlcGate
+	first, firstCtx := g.beginLoad(context.Background(), func() {})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan bool, 1)
+	go func() {
+		attached, _ := g.loadIfCurrent(firstCtx, first, "s1", func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+		done <- attached
+	}()
+	<-entered
+
+	second, secondCtx := g.beginLoad(context.Background(), func() {})
+	if firstCtx.Err() != context.Canceled {
+		t.Fatal("beginLoad did not cancel superseded load while prior load executed")
+	}
+	if second == first || secondCtx.Err() != nil {
+		t.Fatal("new load generation was not issued cleanly")
+	}
+	close(release)
+	if attached := <-done; attached {
+		t.Fatal("superseded load must not report attached after newer beginLoad")
+	}
+	if g.seekIfOwner("s1", func() {}) {
+		t.Fatal("superseded load must not claim ownership")
+	}
+}
+
+func TestVLCGateCommandIfOwner(t *testing.T) {
+	var g vlcGate
+	gen, ctx := g.beginLoad(context.Background(), func() {})
+	if attached, err := g.loadIfCurrent(ctx, gen, "active", func() error { return nil }); err != nil || !attached {
+		t.Fatalf("load: attached=%v err=%v", attached, err)
+	}
+	ran := false
+	if g.commandIfOwner("stale", func() { ran = true }) || ran {
+		t.Fatal("stale sessionId must be rejected")
+	}
+	if !g.commandIfOwner("active", func() { ran = true }) || !ran {
+		t.Fatal("active sessionId must run")
+	}
+	ran = false
+	if !g.commandIfOwner("", func() { ran = true }) || !ran {
+		t.Fatal("empty sessionId should remain allowed for legacy callers")
+	}
+}
+
 func TestParseSeekSeconds(t *testing.T) {
 	for in, want := range map[string]bool{
 		"0": true, "12.5": true, "1e3": true,

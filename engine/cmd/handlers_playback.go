@@ -234,9 +234,24 @@ func (s *APIServer) handleCreatePlayback(w http.ResponseWriter, r *http.Request)
 		"codec":     sess.Codec,
 	})
 	// Start the decrypt/download immediately so the first VLC read is not waiting
-	// on a cold CDN fetch after the renderer finishes session setup.
-	s.startPlaybackCache(sess)
+	// on a cold CDN fetch after the renderer finishes session setup. Skip for
+	// canceled requests or explicit metadata-only hover pre-warms (precache:false).
+	if r.Context().Err() == nil && (req.Precache == nil || *req.Precache) {
+		s.startPlaybackCache(sess)
+	}
 	writeJSON(w, http.StatusCreated, sess)
+}
+
+// audioCacheQualifier encodes the ALAC format tier so 44.1/16, 48/24, 96/24,
+// and 192/24 cache entries never collide across quality switches.
+func audioCacheQualifier(sess *playback.Session) string {
+	if sess == nil {
+		return ""
+	}
+	if sess.Codec == "alac" && sess.SampleRate > 0 && sess.BitDepth > 0 {
+		return fmt.Sprintf("alac-%d-%d", sess.SampleRate, sess.BitDepth)
+	}
+	return sess.Codec
 }
 
 // startPlaybackCache begins a streaming disk-cache download for a song session.
@@ -252,17 +267,18 @@ func (s *APIServer) startPlaybackCache(sess *playback.Session) {
 	default:
 		return
 	}
-	if _, cached := s.diskCache.Path(sess.AssetID, sess.Codec); cached {
+	qualifier := audioCacheQualifier(sess)
+	if _, cached := s.diskCache.Path(sess.AssetID, qualifier); cached {
 		return
 	}
-	if spw := s.diskCache.GetStreaming(sess.AssetID, sess.Codec); spw != nil {
+	if spw := s.diskCache.GetStreaming(sess.AssetID, qualifier); spw != nil {
 		return
 	}
-	spw, err := s.diskCache.BeginStreamingPut(sess.AssetID, sess.Codec)
+	spw, err := s.diskCache.BeginStreamingPut(sess.AssetID, qualifier)
 	if err != nil || spw == nil {
 		return
 	}
-	s.startCacheDownload(sess.ID, audioCacheKey{sess.AssetID, sess.Codec}, spw)
+	s.startCacheDownload(sess.ID, audioCacheKey{sess.AssetID, qualifier}, spw)
 }
 
 func (s *APIServer) handlePlaybackAudio(w http.ResponseWriter, r *http.Request) {
@@ -310,7 +326,7 @@ func (s *APIServer) handlePlaybackAudio(w http.ResponseWriter, r *http.Request) 
 	// MV sessions stream audio direct to MSE — skip disk cache to avoid
 	// colliding with same-AssetID song cache entries.
 	if s.diskCache != nil && sess.Type != "mv" && seekSec == 0 {
-		qualifier := sess.Codec
+		qualifier := audioCacheQualifier(sess)
 		cacheKey := audioCacheKey{sess.AssetID, qualifier}
 		if f, ok := s.diskCache.Get(sess.AssetID, qualifier); ok {
 			defer f.Close()
@@ -319,43 +335,22 @@ func (s *APIServer) handlePlaybackAudio(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 
-		// ALAC cache miss: stream to VLC while downloading in the background.
+		// ALAC/Atmos cache miss: stream while downloading in the background.
 		// This cuts first-play latency from the full lossless download time
 		// (~5-15 s) to the initial buffer fill (~0.5 s). The download goroutine
 		// uses a detached context so the file is always committed even when VLC
 		// disconnects mid-stream (user skips), giving subsequent plays a cache hit.
-		// On commit the file is served via http.ServeContent with full byte-range
-		// support on every subsequent play, enabling accurate SetTime seeks.
-		//
-		// During first play, Accept-Ranges: bytes is advertised so VLC knows it
-		// can send Range requests for seeking. A concurrent Range request hits
-		// GetStreaming and is served by a NewReaderAt on the in-progress writer —
-		// it blocks at the byte level (Android RandomAccessFile model) until the
-		// requested offset is available, then streams from there.
-		if sess.Codec == "alac" {
-			// VLC Range seek during an active streaming download: serve the
-			// requested byte range from the in-progress writer only if the
-			// offset has already been written. Return 416 immediately when the
-			// download hasn't reached the offset yet — VLC then uses SeekReload
-			// (vlc/load with startMs) as a fallback rather than hanging until
-			// its HTTP timeout fires. The 206 status + Content-Range header is
-			// required so VLC updates its byte-position counter correctly.
-			if rangeHdr := r.Header.Get("Range"); rangeHdr != "" {
-				if spw := s.diskCache.GetStreaming(sess.AssetID, qualifier); spw != nil {
+		if sess.Codec == "alac" || sess.Codec == "atmos" || sess.Codec == "ec-3" {
+			if spw := s.diskCache.GetStreaming(sess.AssetID, qualifier); spw != nil {
+				if rangeHdr := r.Header.Get("Range"); rangeHdr != "" {
 					offset := parseRangeStart(rangeHdr)
 					written := spw.Written()
-					log.Printf("[audio] ALAC Range seek id=%s offset=%d written=%d", id, offset, written)
+					log.Printf("[audio] streaming Range seek id=%s codec=%s offset=%d written=%d", id, sess.Codec, offset, written)
 					if offset > written {
-						// Not yet downloaded — tell VLC the range is unsatisfiable so
-						// the renderer can fall back to SeekReload immediately.
 						w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", written))
 						w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 						return
 					}
-					// Offset is available: serve as 206 so VLC treats this as a
-					// ranged response and doesn't reset its position counter to 0.
-					// Use a 1 GiB sentinel for the total size (no ALAC file is that
-					// large) since the true size is unknown during streaming.
 					const sentinel = int64(1 << 30)
 					w.Header().Set("Content-Type", "audio/mp4")
 					w.Header().Set("Accept-Ranges", "bytes")
@@ -364,6 +359,13 @@ func (s *APIServer) handlePlaybackAudio(w http.ResponseWriter, r *http.Request) 
 					reader := spw.NewReaderAt(offset)
 					defer reader.Close()
 					io.Copy(w, reader) //nolint:errcheck
+					return
+				}
+				if reader := spw.NewReaderIfActive(); reader != nil {
+					defer reader.Close()
+					w.Header().Set("Content-Type", "audio/mp4")
+					w.Header().Set("Accept-Ranges", "bytes")
+					io.Copy(w, reader) //nolint:errcheck — client disconnect is normal
 					return
 				}
 			}
@@ -441,12 +443,13 @@ func (s *APIServer) handlePlaybackAudio(w http.ResponseWriter, r *http.Request) 
 // commits when the listener disconnects mid-track (skip).
 func (s *APIServer) startCacheDownload(id string, key audioCacheKey, spw *diskcache.StreamingPutWriter) {
 	vlog.Printf("[cache] startCacheDownload START: session=%s", id)
+	s.alac.enterWriter(key)
 	downloadCtx, cancel := context.WithTimeout(s.shutdownCtx, 15*time.Minute) // shutdownCtx: from PR #1 (https://github.com/Kapy2003/Kapple_Music/pull/1)
 	go func() {
 		defer cancel()
+		defer s.alac.leaveWriter(key)
 		vlog.Printf("[cache] startCacheDownload calling pm.Stream: session=%s", id)
 		err := s.pm.Stream(downloadCtx, id, pipeline.KindAudio, s.alac.writer(downloadCtx, key, spw))
-		s.alac.done(key)
 		if err != nil {
 			log.Printf("[cache] startCacheDownload pm.Stream ERROR: session=%s err=%v", id, err)
 			spw.Discard()
@@ -471,21 +474,22 @@ func (s *APIServer) handlePlaybackPrecache(w http.ResponseWriter, r *http.Reques
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	qualifier := sess.Codec
+	qualifier := audioCacheQualifier(sess)
 	cacheKey := audioCacheKey{sess.AssetID, qualifier}
 	if _, inCache := s.diskCache.Path(sess.AssetID, qualifier); inCache {
 		w.WriteHeader(http.StatusNoContent) // already in cache
 		return
 	}
+	s.alac.enterWriter(cacheKey)
 	bgCtx, cancel := context.WithTimeout(s.shutdownCtx, 10*time.Minute) // shutdownCtx: from PR #1
 	go func() {
 		defer cancel()
+		defer s.alac.leaveWriter(cacheKey)
 		pw, err := s.diskCache.BeginPut(sess.AssetID, qualifier)
 		if err != nil || pw == nil {
 			return
 		}
 		err = s.pm.Stream(bgCtx, id, pipeline.KindAudio, s.alac.writer(bgCtx, cacheKey, pw))
-		s.alac.done(cacheKey)
 		if err != nil {
 			pw.Discard()
 			return
@@ -540,6 +544,9 @@ func (s *APIServer) handlePlaybackContext(w http.ResponseWriter, r *http.Request
 	}
 	if payload.AlacMax <= 0 {
 		payload.AlacMax = s.alacMax
+	}
+	if payload.Language == "" {
+		payload.Language = s.lang(r)
 	}
 	jobID := s.scheduler.Submit(payload)
 	writeJSON(w, http.StatusAccepted, map[string]string{"jobId": jobID})

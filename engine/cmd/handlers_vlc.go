@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -18,7 +20,7 @@ import (
 // alacCacheVersion is bumped whenever a bug fix changes which bytes are written
 // to the ALAC disk cache. On mismatch, all *-alac.m4a files are deleted so VLC
 // never replays a fragment-0 that was written by the old, broken key path.
-const alacCacheVersion = "cbcs-fairplay-rotation-v10"
+const alacCacheVersion = "cbcs-fairplay-rotation-v11-quality-tiers"
 
 // invalidateALACCacheIfStale deletes every committed ALAC cache file when the
 // on-disk version marker does not match alacCacheVersion. This is a one-time
@@ -46,6 +48,20 @@ func invalidateALACCacheIfStale(cacheDir string) {
 	_ = os.WriteFile(verFile, []byte(alacCacheVersion), 0o644)
 }
 
+func decodeOptionalSessionID(w http.ResponseWriter, r *http.Request) (string, error) {
+	if r.Body == nil {
+		return "", nil
+	}
+	var req struct {
+		SessionID string `json:"sessionId"`
+	}
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	return req.SessionID, nil
+}
+
 func (s *APIServer) handleVLCLoad(w http.ResponseWriter, r *http.Request) {
 	if s.vlcPlayer == nil {
 		http.Error(w, "libvlc not available", http.StatusServiceUnavailable)
@@ -71,15 +87,16 @@ func (s *APIServer) handleVLCLoad(w http.ResponseWriter, r *http.Request) {
 	}
 	// The player is about to wait on this asset's bytes: let its download go first.
 	// Nothing to protect when the file is cached or the download is already well ahead.
+	qualifier := audioCacheQualifier(sess)
 	hold := s.diskCache != nil
 	if s.diskCache != nil {
-		if _, cached := s.diskCache.Path(sess.AssetID, sess.Codec); cached {
+		if _, cached := s.diskCache.Path(sess.AssetID, qualifier); cached {
 			hold = false
-		} else if spw := s.diskCache.GetStreaming(sess.AssetID, sess.Codec); spw != nil && spw.Written() >= alacStartBytes {
+		} else if spw := s.diskCache.GetStreaming(sess.AssetID, qualifier); spw != nil && spw.Written() >= alacStartBytes {
 			hold = false
 		}
 	}
-	cacheKey := audioCacheKey{sess.AssetID, sess.Codec}
+	cacheKey := audioCacheKey{sess.AssetID, qualifier}
 	loadGeneration, loadCtx := s.vlcGate.beginLoad(r.Context(), func() {
 		s.alac.Foreground(cacheKey, hold)
 	})
@@ -170,7 +187,17 @@ func (s *APIServer) handleVLCPause(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "libvlc not available", http.StatusServiceUnavailable)
 		return
 	}
-	s.vlcPlayer.Pause()
+	sessionID, err := decodeOptionalSessionID(w, r)
+	if err != nil {
+		http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if !s.vlcGate.commandIfOwner(sessionID, func() {
+		s.vlcPlayer.Pause()
+	}) {
+		http.Error(w, "session does not own the player", http.StatusConflict)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -179,7 +206,17 @@ func (s *APIServer) handleVLCResume(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "libvlc not available", http.StatusServiceUnavailable)
 		return
 	}
-	s.vlcPlayer.Resume()
+	sessionID, err := decodeOptionalSessionID(w, r)
+	if err != nil {
+		http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if !s.vlcGate.commandIfOwner(sessionID, func() {
+		s.vlcPlayer.Resume()
+	}) {
+		http.Error(w, "session does not own the player", http.StatusConflict)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 }
 

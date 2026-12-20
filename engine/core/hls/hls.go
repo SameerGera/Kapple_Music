@@ -71,7 +71,10 @@ type Master struct {
 	Alternatives []Alternative
 }
 
-const masterCacheTTL = 2 * time.Minute
+const (
+	masterCacheTTL = 2 * time.Minute
+	masterCacheMax = 256
+)
 
 type cachedMaster struct {
 	m   *Master
@@ -86,8 +89,11 @@ var (
 func cachedOpenMaster(rawURL string) *Master {
 	masterCacheMu.Lock()
 	defer masterCacheMu.Unlock()
-	if c, ok := masterCache[rawURL]; ok && time.Now().Before(c.exp) {
-		return c.m
+	if c, ok := masterCache[rawURL]; ok {
+		if time.Now().Before(c.exp) {
+			return c.m
+		}
+		delete(masterCache, rawURL)
 	}
 	return nil
 }
@@ -96,8 +102,26 @@ func storeMaster(rawURL string, m *Master) {
 	if m == nil {
 		return
 	}
+	now := time.Now()
 	masterCacheMu.Lock()
-	masterCache[rawURL] = cachedMaster{m: m, exp: time.Now().Add(masterCacheTTL)}
+	if len(masterCache) >= masterCacheMax {
+		for k, v := range masterCache {
+			if !now.Before(v.exp) {
+				delete(masterCache, k)
+			}
+		}
+		if len(masterCache) >= masterCacheMax {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, v := range masterCache {
+				if oldestKey == "" || v.exp.Before(oldestExp) {
+					oldestKey, oldestExp = k, v.exp
+				}
+			}
+			delete(masterCache, oldestKey)
+		}
+	}
+	masterCache[rawURL] = cachedMaster{m: m, exp: now.Add(masterCacheTTL)}
 	masterCacheMu.Unlock()
 }
 
@@ -420,7 +444,13 @@ func audioFormatsByGroup(master string) map[string]audioFormat {
 			af.bitDepth, _ = atoi(m[1])
 		}
 		if af.sampleRate == 0 {
-			af.sampleRate, af.bitDepth = alacFormatFromText(gm[1])
+			sr, bd := alacFormatFromText(gm[1])
+			if sr > 0 {
+				af.sampleRate = sr
+			}
+			if af.bitDepth == 0 && bd > 0 {
+				af.bitDepth = bd
+			}
 		}
 		if af.sampleRate > 0 || af.bitDepth > 0 {
 			out[gm[1]] = af

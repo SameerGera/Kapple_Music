@@ -93,7 +93,7 @@ test('quality badge uses the engine session sampleRate and bitDepth', () => {
 
 test('hover pre-warm debounce is 150ms and clicks start playback immediately', () => {
     assert.match(pbSrc, /const HOVER_INTENT_MS = 150/);
-    assert.match(pbSrc, /function _speculativeOpen\(/);
+    assert.match(pbSrc, /precache:\s*false/);
     assert.match(pbSrc, /_triggerDirectPlay\(_pendingExternalClickCatalogId, mk\)/);
     assert.match(pbSrc, /_triggerDirectPlay\(String\(targetSongId\), mk\)/);
 });
@@ -117,11 +117,11 @@ test('streaming quality prefs load before the first playback session', () => {
 test('skip uses the live MusicKit queue and DirectPlay reuses a pre-warmed session', () => {
     assert.match(pbSrc, /function _syncQueueContainer\(mk\)/);
     assert.match(pbSrc, /_syncQueueContainer\(mk\);/);
-    assert.match(pbSrc, /_sessionContainerIdx = ci;\n        _sessionItemIdx = ii;/);
+    assert.match(pbSrc, /_sessionContainerIdx = ci;\n {8}_sessionItemIdx = ii;/);
     assert.match(pbSrc, /function _takeWarmedSession\(adamId\)/);
     assert.match(pbSrc, /let sess = _takeWarmedSession\(adamId\);/);
     assert.match(pbSrc, /early VLC load/);
-    assert.match(pbSrc, /_earlyVlcSession && _earlyVlcSession === _sessionId/);
+    assert.match(pbSrc, /_earlyVlcLoadP && _earlyVlcSession === _sessionId/);
     assert.match(pbSrc, /no audio element for \$\{adamId\}/);
     assert.match(pbSrc, /function _numericCatalogId\(itemOrId\)/);
     assert.match(pbSrc, /Keep the confirm flags until the next reset/);

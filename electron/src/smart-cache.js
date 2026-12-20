@@ -125,6 +125,7 @@ class SmartCache {
             lossless: window._kappleLossless ?? false,
             hiRes:    !!(window._kappleLossless && window._kappleStreamingQuality === 'hi-res-lossless'),
             atmos:    typeof window._kappleWantAtmos === 'function' ? window._kappleWantAtmos() : false,
+            language: navigator.language || 'en-US',
             tracks: tracks.slice(start, start + MAX_CONTEXT_TRACKS).map((t, k) => {
                 const i = start + k;
                 const assetId = t?.playParams?.catalogId ?? t?.attributes?.playParams?.catalogId

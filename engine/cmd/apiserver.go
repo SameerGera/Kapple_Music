@@ -137,6 +137,7 @@ type PlaybackRequest struct {
 	} `json:"capabilities"`
 	MVMaxHeight int   `json:"mvMaxHeight"`         // 0 = auto (defaults to 1080 in provider)
 	ClickedAt   int64 `json:"clickedAt,omitempty"` // renderer click time (Unix ms) for ui_to_engine_ms
+	Precache    *bool `json:"precache,omitempty"`  // nil/true = start streaming cache download on open; false = metadata/session only
 }
 
 // StreamInfo describes one available stream quality returned by GET /metadata.

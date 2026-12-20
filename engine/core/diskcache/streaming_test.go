@@ -2,6 +2,7 @@ package diskcache
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -378,4 +379,86 @@ func TestEvictCoalescesConcurrentRequests(t *testing.T) {
 	if c.evicting.Load() {
 		t.Fatal("eviction flag left set")
 	}
+}
+
+func TestStreamingReader_WaitForBytes(t *testing.T) {
+	t.Run("unblocks at threshold", func(t *testing.T) {
+		c, _ := New(t.TempDir())
+		spw, _ := c.BeginStreamingPut("w1", "alac")
+		defer spw.Commit() //nolint:errcheck
+		r := spw.NewReader()
+		defer r.Close()
+		done := make(chan error, 1)
+		go func() { done <- r.WaitForBytes(context.Background(), 8) }()
+		spw.Write([]byte("1234")) //nolint:errcheck
+		time.Sleep(20 * time.Millisecond)
+		spw.Write([]byte("5678")) //nolint:errcheck
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("WaitForBytes did not unblock at threshold")
+		}
+	})
+
+	t.Run("unblocks on Commit below threshold", func(t *testing.T) {
+		c, _ := New(t.TempDir())
+		spw, _ := c.BeginStreamingPut("w2", "alac")
+		r := spw.NewReader()
+		defer r.Close()
+		done := make(chan error, 1)
+		go func() { done <- r.WaitForBytes(context.Background(), 1024) }()
+		spw.Write([]byte("short")) //nolint:errcheck
+		spw.Commit()               //nolint:errcheck
+		if err := <-done; err != nil {
+			t.Fatalf("expected nil on short Commit, got %v", err)
+		}
+	})
+
+	t.Run("returns error on Discard", func(t *testing.T) {
+		c, _ := New(t.TempDir())
+		spw, _ := c.BeginStreamingPut("w3", "alac")
+		r := spw.NewReader()
+		defer r.Close()
+		done := make(chan error, 1)
+		go func() { done <- r.WaitForBytes(context.Background(), 1024) }()
+		time.Sleep(10 * time.Millisecond)
+		spw.Discard()
+		if err := <-done; err == nil {
+			t.Fatal("expected error on Discard")
+		}
+	})
+
+	t.Run("returns ErrReaderAborted on Abort", func(t *testing.T) {
+		c, _ := New(t.TempDir())
+		spw, _ := c.BeginStreamingPut("w4", "alac")
+		defer spw.Discard()
+		r := spw.NewReader()
+		defer r.Close()
+		done := make(chan error, 1)
+		go func() { done <- r.WaitForBytes(context.Background(), 1024) }()
+		time.Sleep(10 * time.Millisecond)
+		r.Abort()
+		if err := <-done; !errors.Is(err, ErrReaderAborted) {
+			t.Fatalf("err = %v, want ErrReaderAborted", err)
+		}
+	})
+
+	t.Run("returns context.Canceled on cancel", func(t *testing.T) {
+		c, _ := New(t.TempDir())
+		spw, _ := c.BeginStreamingPut("w5", "alac")
+		defer spw.Discard()
+		r := spw.NewReader()
+		defer r.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- r.WaitForBytes(ctx, 1024) }()
+		time.Sleep(10 * time.Millisecond)
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	})
 }

@@ -244,6 +244,34 @@ func TestSelectALAC_FallsBackBelowCapWhen96kMissing(t *testing.T) {
 	}
 }
 
+func TestAudioFormatsByGroupPreservesBitDepth(t *testing.T) {
+	t.Parallel()
+	master := "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-custom\",BIT-DEPTH=24,NAME=\"Lossless\"\n"
+	got := audioFormatsByGroup(master)
+	af, ok := got["audio-custom"]
+	if !ok {
+		t.Fatal("expected audio-custom group")
+	}
+	if af.bitDepth != 24 {
+		t.Fatalf("bitDepth = %d, want 24", af.bitDepth)
+	}
+}
+
+func TestMasterCacheBounded(t *testing.T) {
+	masterCacheMu.Lock()
+	masterCache = map[string]cachedMaster{}
+	masterCacheMu.Unlock()
+	for i := 0; i < masterCacheMax+20; i++ {
+		storeMaster(string(rune('a'+(i%26)))+string(rune('A'+(i/26)))+"-url", &Master{})
+	}
+	masterCacheMu.Lock()
+	n := len(masterCache)
+	masterCacheMu.Unlock()
+	if n > masterCacheMax {
+		t.Fatalf("masterCache size = %d, want <= %d", n, masterCacheMax)
+	}
+}
+
 func TestSelectByCodec_NoMatch(t *testing.T) {
 	t.Parallel()
 	m := &Master{Variants: []Variant{

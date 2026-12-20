@@ -715,7 +715,7 @@ func (s *cbcsSkipSource) streamAttemptSkip(ctx context.Context, w io.Writer) err
 	dialCh := make(chan dialOut, 1)
 	go func() {
 		tr.RecordCBCSDialStart()
-		conn, err := s.dialer.DialCBCS(ctx)
+		conn, err := s.dialer.DialCBCS(dlCtx)
 		if err == nil {
 			tr.RecordCBCSDialConnected()
 		}
@@ -726,6 +726,7 @@ func (s *cbcsSkipSource) streamAttemptSkip(ctx context.Context, w io.Writer) err
 		if dialTaken {
 			return
 		}
+		cancel(nil)
 		dr := <-dialCh
 		if dr.conn != nil {
 			dr.conn.Close()
@@ -876,7 +877,7 @@ func (s *cbcsSource) streamAttempt(ctx context.Context, w io.Writer) error {
 	dialCh := make(chan dialOut, 1)
 	go func() {
 		tr.RecordCBCSDialStart()
-		conn, err := s.dialer.DialCBCS(ctx)
+		conn, err := s.dialer.DialCBCS(dlCtx)
 		if err == nil {
 			tr.RecordCBCSDialConnected()
 		}
@@ -887,6 +888,7 @@ func (s *cbcsSource) streamAttempt(ctx context.Context, w io.Writer) error {
 		if dialTaken {
 			return
 		}
+		cancel(nil)
 		dr := <-dialCh
 		if dr.conn != nil {
 			dr.conn.Close()

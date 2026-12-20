@@ -138,3 +138,22 @@ func TestALACGate_NilIsTransparent(t *testing.T) {
 		t.Fatalf("nil gate altered the write: %q, %v", buf.String(), err)
 	}
 }
+
+func TestALACGateWriterRefcountDoesNotReleaseEarly(t *testing.T) {
+	g := newALACGate()
+	fg := audioCacheKey{"track", "alac-192000-24"}
+	bg := g.writer(context.Background(), audioCacheKey{"other", "alac-96000-24"}, &bytes.Buffer{}).(*gatedWriter)
+
+	g.enterWriter(fg)
+	g.enterWriter(fg)
+	g.Foreground(fg, true)
+
+	parked := writeAsync(bg, 1)
+	expectBlocked(t, parked, "background while two foreground writers are active")
+
+	g.leaveWriter(fg)
+	expectBlocked(t, parked, "background after only first foreground writer finishes")
+
+	g.leaveWriter(fg)
+	expectDone(t, parked, "background after last foreground writer finishes")
+}

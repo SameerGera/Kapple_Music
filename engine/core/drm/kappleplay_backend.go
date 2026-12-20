@@ -732,6 +732,7 @@ func (b *kappleplayBackend) DialCBCS(ctx context.Context) (net.Conn, error) {
 		case <-time.After(60 * time.Second):
 			log.Printf("[drm] DialCBCS: hybris init wait timed out — proceeding without ALAC")
 		case <-ctx.Done():
+			client.Close()
 			server.Close()
 			return nil, ctx.Err()
 		}

@@ -121,6 +121,7 @@ type ContextPayload struct {
 	HiRes        bool        `json:"hiRes"`
 	Atmos        bool        `json:"atmos"`
 	AlacMax      int         `json:"alacMax,omitempty"`
+	Language     string      `json:"language,omitempty"`
 }
 
 // Quality is the capability set a pre-warmed session was opened with.
@@ -265,6 +266,7 @@ type workItem struct {
 	token      string
 	mut        string
 	quality    Quality
+	language   string
 	ctx        context.Context
 	baseScore  float64   // computed once at Submit time via scoreTrack
 	enqueuedAt time.Time // for aging calculation
@@ -601,6 +603,7 @@ func (s *Scheduler) Submit(payload ContextPayload) string {
 			token:      tok,
 			mut:        mut,
 			quality:    q,
+			language:   payload.Language,
 			ctx:        ctx,
 			baseScore:  scoreTrack(t),
 			enqueuedAt: now,
@@ -642,8 +645,9 @@ func (s *Scheduler) Cancel(id string) bool {
 // when its quality flags (Lossless / HiRes / Atmos / AlacMax) match the
 // caller's request, allowing real playback to skip the catalog + manifest
 // round-trip. Returns ("", false) if no matching session exists or it has
-// expired. A mismatched-quality or expired entry is released and a background
-// re-warm is kicked off so subsequent requests benefit from a fresh session.
+// expired. An expired entry is released and re-warmed in the background; a
+// mismatched-quality entry is released without triggering a duplicate Open
+// while the caller immediately opens the requested tier.
 func (s *Scheduler) TakePreWarmed(assetID string, want Quality) (sessionID string, ok bool) {
 	s.mu.Lock()
 	entry, found := s.preWarmed[assetID]
@@ -662,16 +666,10 @@ func (s *Scheduler) TakePreWarmed(assetID string, want Quality) (sessionID strin
 		return "", false
 	}
 	if !entry.quality.equal(want) {
-		// Quality mismatch — never serve a 44.1 kHz pre-warm to a Hi-Res play.
+		// Quality mismatch — release the stale session and let the caller's
+		// immediate Open handle this track without racing a duplicate rewarm.
 		if s.pm != nil {
 			s.pm.Release(entry.sessionID)
-			newEntry := entry
-			newEntry.quality = want
-			newEntry.req.Lossless = want.Lossless
-			newEntry.req.HiRes = want.HiRes
-			newEntry.req.Atmos = want.Atmos
-			newEntry.req.AlacMax = want.AlacMax
-			go s.rewarm(newEntry)
 		}
 		return "", false
 	}
@@ -891,6 +889,7 @@ func (s *Scheduler) warm(item *workItem) {
 			HiRes:      item.quality.HiRes,
 			Atmos:      item.quality.Atmos,
 			AlacMax:    item.quality.AlacMax,
+			Language:   item.language,
 			Private:    true,
 		})
 		if err != nil {
@@ -926,6 +925,7 @@ func (s *Scheduler) warm(item *workItem) {
 				HiRes:      item.quality.HiRes,
 				Atmos:      item.quality.Atmos,
 				AlacMax:    item.quality.AlacMax,
+				Language:   item.language,
 			},
 		}
 		s.mu.Unlock()

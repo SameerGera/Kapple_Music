@@ -471,6 +471,8 @@ function _syncQueueContainer(mk) {
     }
     if (playingId && ids[pos] === playingId) {
         _sessionItemIdx = pos;
+    } else if (playingId && cur.items[pos] === playingId) {
+        _sessionItemIdx = pos;
     } else if (playingId) {
         const idx = cur.items.indexOf(playingId);
         _sessionItemIdx = idx >= 0 ? idx : pos;
@@ -496,9 +498,11 @@ function _numericCatalogId(itemOrId) {
 
 function _directPlayOwns(adamId) {
     if (!adamId) return false;
-    const id = String(adamId);
-    if (_directPlayAdamId && String(_directPlayAdamId) === id) return true;
-    return !!( _currentAssetId && String(_currentAssetId) === id && (_vlcLive || _sessionId) );
+    const id = _numericCatalogId(adamId) || String(adamId);
+    const dpId = _numericCatalogId(_directPlayAdamId) || (_directPlayAdamId != null ? String(_directPlayAdamId) : '');
+    if (dpId && dpId === id) return true;
+    const curId = _numericCatalogId(_currentAssetId) || (_currentAssetId != null ? String(_currentAssetId) : '');
+    return !!(curId && curId === id && (_vlcLive || _sessionId));
 }
 
 function _songIdFromHref(href) {
@@ -508,7 +512,15 @@ function _songIdFromHref(href) {
 
 let _optimisticNp = null;
 let _optimisticNpTimer = null;
-let _optimisticNpHoldUntil = 0;
+let _optimisticNpLastMprisId = null;
+
+function _isAlbumRoute() {
+    try {
+        return /\/album\//.test(location?.pathname || '');
+    } catch (_) {
+        return false;
+    }
+}
 
 function _pageArtworkUrl() {
     const img = document.querySelector(
@@ -522,10 +534,12 @@ function _rowMetaForSong(adamId, e) {
         || document.querySelector(`a[href*="/song/"][href*="/${adamId}"]`)?.closest('[data-testid="track-list-item"], [data-testid="track-lockup"], [data-testid="library-track"], li, article');
     if (!row) return null;
     const title = (row.querySelector('a[href*="/song/"]')?.textContent || row.querySelector('[data-testid="track-title"]')?.textContent || '').trim();
+    const allowPageFallback = _isAlbumRoute();
     const artist = (row.querySelector('a[href*="/artist/"]')?.textContent
-        || document.querySelector('.headings__metadata a[href*="/artist/"], .product-creator a[href*="/artist/"]')?.textContent
+        || (allowPageFallback ? document.querySelector('.headings__metadata a[href*="/artist/"], .product-creator a[href*="/artist/"]')?.textContent : '')
         || '').trim();
-    const art = row.querySelector('img')?.currentSrc || row.querySelector('img')?.src || _pageArtworkUrl();
+    const rowImg = row.querySelector('img');
+    const art = rowImg?.currentSrc || rowImg?.src || (allowPageFallback ? _pageArtworkUrl() : '');
     return title ? { id: String(adamId), title, artist, art } : null;
 }
 
@@ -537,65 +551,105 @@ function _queueMetaForSong(mk, adamId) {
     return { id: String(adamId), title: a.name, artist: a.artistName || '', art, item };
 }
 
-function _setLcdText(root, text) {
-    if (!root || !text) return;
-    const leaves = [...root.querySelectorAll('a, span, div')].filter(n =>
-        n.id !== 'kapple-quality-badge'
-        && !n.closest('#kapple-quality-badge')
-        && n.children.length === 0
-        && (n.textContent || '').trim()
-    );
-    if (leaves.length) leaves.forEach(n => { n.textContent = text; });
+function _lcdRoot() {
+    // Prefer the outer LCD container so the overlay covers both artwork and
+    // metadata without touching Apple Music's Svelte/Glimmer DOM nodes.
+    return document.querySelector('.web-chrome-playback-lcd, .player-lcd, amp-lcd, [data-testid="lcd-metadata"]');
 }
 
-function _lcdRoot() {
-    return document.querySelector('[data-testid="lcd-metadata"], .player-lcd, .web-chrome-playback-lcd, amp-lcd');
+function _clearOptimisticNowPlaying() {
+    if (_optimisticNpTimer) {
+        clearTimeout(_optimisticNpTimer);
+        _optimisticNpTimer = null;
+    }
+    _optimisticNp = null;
+    _optimisticNpLastMprisId = null;
+    const existing = document.getElementById('kapple-optimistic-lcd');
+    if (existing) {
+        const parent = existing.parentNode;
+        existing.remove();
+        if (parent?.dataset && 'kapplePrevPos' in parent.dataset) {
+            if (parent.dataset.kapplePrevPos) parent.style.position = parent.dataset.kapplePrevPos;
+            else parent.style.removeProperty('position');
+            delete parent.dataset.kapplePrevPos;
+        }
+    }
+}
+
+function _ensureOptimisticOverlay(lcd) {
+    let ov = document.getElementById('kapple-optimistic-lcd');
+    if (ov && ov.parentNode === lcd) return ov;
+    if (ov) _clearOptimisticNowPlaying();
+    if (!lcd) return null;
+    try {
+        const pos = window.getComputedStyle?.(lcd)?.position;
+        if (!pos || pos === 'static') {
+            lcd.dataset.kapplePrevPos = lcd.style.position || '';
+            lcd.style.position = 'relative';
+        }
+    } catch (_) {}
+    ov = document.createElement('div');
+    ov.id = 'kapple-optimistic-lcd';
+    ov.setAttribute('aria-hidden', 'true');
+    ov.style.cssText =
+        'position:absolute;inset:0;z-index:20;pointer-events:none;' +
+        'display:flex;align-items:center;gap:10px;padding:0 10px;' +
+        'overflow:hidden;border-radius:inherit;' +
+        'background:var(--playerBackground,var(--systemToolbarTitlebarMaterial,rgba(28,28,30,0.96)));';
+    const img = document.createElement('img');
+    img.dataset.role = 'art';
+    img.alt = '';
+    img.style.cssText = 'width:40px;height:40px;border-radius:5px;object-fit:cover;flex-shrink:0;display:none;';
+    const textWrap = document.createElement('div');
+    textWrap.style.cssText = 'min-width:0;flex:1;display:flex;flex-direction:column;justify-content:center;gap:1px;overflow:hidden;';
+    const titleEl = document.createElement('div');
+    titleEl.dataset.role = 'title';
+    titleEl.style.cssText = 'font-size:13px;font-weight:600;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--systemPrimary,#fff);';
+    const artistEl = document.createElement('div');
+    artistEl.dataset.role = 'artist';
+    artistEl.style.cssText = 'font-size:12px;font-weight:400;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--systemSecondary,rgba(255,255,255,0.65));';
+    textWrap.append(titleEl, artistEl);
+    ov.append(img, textWrap);
+    lcd.appendChild(ov);
+    return ov;
 }
 
 function _paintOptimisticNowPlaying(meta) {
     if (!meta?.title) return;
-    const same = _optimisticNp && _optimisticNp.id === meta.id;
     _optimisticNp = meta;
     const lcd = _lcdRoot();
     if (lcd) {
-        const titleEl = lcd.querySelector('.marquee--primary, [data-testid="lcd-title"]');
-        const artistEl = lcd.querySelector('.marquee--secondary, [data-testid="lcd-subtitle"]');
-        if (titleEl) _setLcdText(titleEl, meta.title);
-        if (meta.artist && artistEl) _setLcdText(artistEl, meta.artist);
-    }
-    if (meta.art) {
-        document.querySelectorAll([
-            '.web-chrome-playback-lcd img',
-            '[data-testid="lcd-artwork"] img',
-            'amp-lcd img',
-            '.lcd-artwork img',
-            '.web-chrome-playback-controls__artwork img',
-            '.player-lcd img',
-            'amp-playback-controls-lcd img',
-        ].join(','))
-            .forEach(img => { if (img.src !== meta.art) img.src = meta.art; });
-    }
-    window.kappleBridge?.mprisUpdate?.({
-        status: 'Playing',
-        metadata: {
-            'xesam:title': meta.title,
-            'xesam:artist': meta.artist ? [meta.artist] : [],
-            'mpris:artUrl': meta.art || '',
-        },
-    });
-    if (!same) _optimisticNpHoldUntil = Date.now() + 8000;
-    if (!_optimisticNpTimer) {
-        const hold = () => {
-            if (!_optimisticNp || Date.now() > _optimisticNpHoldUntil) {
-                _optimisticNp = null;
-                _optimisticNpTimer = null;
-                return;
+        const ov = _ensureOptimisticOverlay(lcd);
+        if (ov) {
+            const titleEl = ov.querySelector('[data-role="title"]');
+            const artistEl = ov.querySelector('[data-role="artist"]');
+            const img = ov.querySelector('[data-role="art"]');
+            if (titleEl) titleEl.textContent = meta.title;
+            if (artistEl) artistEl.textContent = meta.artist || '';
+            if (img) {
+                if (meta.art) {
+                    if (img.getAttribute('src') !== meta.art) img.src = meta.art;
+                    img.style.display = 'block';
+                } else {
+                    img.removeAttribute('src');
+                    img.style.display = 'none';
+                }
             }
-            _paintOptimisticNowPlaying(_optimisticNp);
-            _optimisticNpTimer = setTimeout(hold, 80);
-        };
-        _optimisticNpTimer = setTimeout(hold, 80);
+        }
     }
+    if (_optimisticNpLastMprisId !== meta.id) {
+        _optimisticNpLastMprisId = meta.id;
+        window.kappleBridge?.mprisUpdate?.({
+            status: 'Playing',
+            metadata: {
+                'xesam:title': meta.title,
+                'xesam:artist': meta.artist ? [meta.artist] : [],
+                'mpris:artUrl': meta.art || '',
+            },
+        });
+    }
+    if (_optimisticNpTimer) clearTimeout(_optimisticNpTimer);
+    _optimisticNpTimer = setTimeout(_clearOptimisticNowPlaying, 4000);
 }
 
 function _optimisticNowPlaying(adamId, mk, e) {
@@ -604,9 +658,16 @@ function _optimisticNowPlaying(adamId, mk, e) {
     if (meta) _paintOptimisticNowPlaying(meta);
 }
 
-function _beginClickPlayback(adamId, mk, e) {
+function _beginClickPlayback(adamId, mk, e, { pauseVlc = true } = {}) {
     window._kappleSmartCache?.cancelBrowseWarm?.();
-    if (_vlcLive) fetch(`${ENGINE}/api/v1/vlc/pause`, { method: 'POST' }).catch(() => {});
+    if (pauseVlc && _vlcLive && _sessionId) {
+        const sid = _sessionId;
+        fetch(`${ENGINE}/api/v1/vlc/pause`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sessionId: sid }),
+        }).catch(() => {});
+    }
     _optimisticNowPlaying(adamId, mk, e);
 }
 
@@ -639,19 +700,56 @@ function _catalogIdFromClick(e) {
     return _songIdFromHref(row?.querySelector?.('a[href*="/song/"]')?.href);
 }
 
-function _takeWarmedSession(adamId) {
-    if (_nextAlacSession?.adamId === adamId) {
-        const sess = _nextAlacSession.sess;
-        _nextAlacSession = null;
-        console.log(`[Kapple Music Gapless] ✓ HIT — DirectPlay using pre-warmed ${sess.sessionId} codec=${sess.codec}`);
-        return sess;
+function _capsKey(isVideo = false) {
+    const c = _playbackCaps(isVideo);
+    return `${c.lossless ? 1 : 0}:${c.hiRes ? 1 : 0}:${c.atmos ? 1 : 0}:${c.video ? 1 : 0}`;
+}
+
+function _invalidateWarmedSessions() {
+    if (_nextAlacSession) { deleteSession(_nextAlacSession.sess.sessionId); _nextAlacSession = null; }
+    if (_nextAacSession) {
+        deleteSession(_nextAacSession.sess.sessionId);
+        _nextAacSession = null;
+        _discardNextAacStream?.();
     }
-    if (_hoverSessions.has(adamId)) {
-        const entry = _hoverSessions.get(adamId);
+    if (_nextMvSession) { deleteSession(_nextMvSession.sess.sessionId); _nextMvSession = null; }
+    for (const [, entry] of _hoverSessions) {
+        if (entry?.sess?.sessionId) deleteSession(entry.sess.sessionId);
+    }
+    _hoverSessions.clear();
+    _nextAlacTried = false;
+    _nextAlacRetries = 0;
+    _nextAacTried = false;
+    _nextMvTried = false;
+    if (_mkInstance) window._kappleSmartCache?.onTrackChange?.(_mkInstance);
+}
+
+function _takeWarmedSession(adamId) {
+    const key = _numericCatalogId(adamId) || String(adamId);
+    const wantCaps = _capsKey(false);
+    if (_nextAlacSession) {
+        const nextKey = _numericCatalogId(_nextAlacSession.adamId) || String(_nextAlacSession.adamId);
+        if (nextKey === key) {
+            const { sess, capsKey } = _nextAlacSession;
+            _nextAlacSession = null;
+            if (!capsKey || capsKey === wantCaps) {
+                console.log(`[Kapple Music Gapless] ✓ HIT — DirectPlay using pre-warmed ${sess.sessionId} codec=${sess.codec}`);
+                return sess;
+            }
+            deleteSession(sess.sessionId);
+        }
+    }
+    if (_hoverSessions.has(key)) {
+        const entry = _hoverSessions.get(key);
+        _hoverSessions.delete(key);
         if (entry && !entry.isVideo) {
-            _hoverSessions.delete(adamId);
-            console.log(`[Kapple Music Hover] ✓ HIT — DirectPlay using hover session ${entry.sess.sessionId} codec=${entry.sess.codec}`);
-            return entry.sess;
+            if (!entry.capsKey || entry.capsKey === wantCaps) {
+                console.log(`[Kapple Music Hover] ✓ HIT — DirectPlay using hover session ${entry.sess.sessionId} codec=${entry.sess.codec}`);
+                return entry.sess;
+            }
+            deleteSession(entry.sess.sessionId);
+        } else if (entry?.sess?.sessionId) {
+            deleteSession(entry.sess.sessionId);
         }
     }
     return null;
@@ -863,11 +961,14 @@ let _syncVLCControls = () => {};
 let _pendingVLCIntent = null;
 const _vlcTransport = createTransportController({
     scope: () => _sessionId,
-    send: async paused => {
+    send: async (paused, sid = _sessionId) => {
         const response = await fetch(`${ENGINE}/api/v1/vlc/${paused ? 'pause' : 'resume'}`, {
-            method: 'POST', signal: AbortSignal.timeout(4000),
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sessionId: sid || '' }),
+            signal: AbortSignal.timeout(4000),
         });
-        if (!response.ok) throw new Error(`VLC transport: HTTP ${response.status}`);
+        if (!response.ok && response.status !== 409) throw new Error(`VLC transport: HTTP ${response.status}`);
     },
 });
 function _requestVLCTransport(paused) {
@@ -967,7 +1068,6 @@ let _downloadsQuality  = 'lossless'; // same options, applied to export requests
 let _atmosEnabled     = false;       // explicit Atmos preference; unset does not override Hi-Res
 let _atmosPrefSet     = false;       // true once prefs or the toggle set atmos-enabled
 let _losslessWaitDone = false;  // true after waitForLossless has timed out once — skip future waits
-let _speculativeOpenAbort = null;
 let _clickAtMs = 0;
 
 // Hi-Res ALAC wins over Atmos unless the user explicitly enabled Atmos.
@@ -994,44 +1094,6 @@ function _muteMKAudio() {
         const mkAudio = getMKAudio();
         if (mkAudio && _nativeMutedSet) _nativeMutedSet.call(mkAudio, true);
     } catch (_) {}
-}
-
-function _speculativeOpen(adamId) {
-    if (!adamId || _isVideoId(adamId)) return;
-    const mk = _mkInstance;
-    if (!mk) return;
-    if (_hoverSessions.has(adamId) || _hoverInflight.has(adamId)) return;
-    try { _speculativeOpenAbort?.abort(); } catch (_) {}
-    _speculativeOpenAbort = new AbortController();
-    const signal = _speculativeOpenAbort.signal;
-    _clickAtMs = Date.now();
-    _hoverInflight.add(adamId);
-    const sf = mk.storefrontId ?? 'us';
-    fetch(`${ENGINE}/api/v1/playback`, {
-        method:  'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal,
-        body: JSON.stringify({
-            assetId:    adamId,
-            storefront: sf,
-            capabilities: _playbackCaps(false),
-            clickedAt:  _clickAtMs,
-            token:          mk.developerToken ?? '',
-            mediaUserToken: getMUT(),
-        }),
-    }).then(async (sessResp) => {
-        if (!sessResp.ok || signal.aborted) return;
-        const sess = await sessResp.json();
-        if (signal.aborted) { deleteSession(sess.sessionId); return; }
-        if (_hoverSessions.size >= 4) {
-            const oldest = _hoverSessions.keys().next().value;
-            const { sess: old } = _hoverSessions.get(oldest);
-            deleteSession(old.sessionId);
-            _hoverSessions.delete(oldest);
-        }
-        _hoverSessions.set(adamId, { sess, isVideo: false });
-        console.log(`[Kapple Music] speculative open ${adamId} session=${sess.sessionId} codec=${sess.codec} ui_to_engine_ms=${Date.now() - _clickAtMs}`);
-    }).catch(() => {}).finally(() => { _hoverInflight.delete(adamId); });
 }
 let _snapshotEventId  = -1;     // SSE meta.id of the last engine.snapshot — drm events older than this are stale replays
 
@@ -1378,6 +1440,7 @@ let _sessionId      = null;
 let _currentAssetId = null;
 let _earlyVlcSession = null; // session already handed to libvlc before MusicKit created <audio>
 let _earlyVlcLoadP = null;
+let _earlyVlcLoadCtrl = null;
 let _durationSec = 0;
 // Audio analysis for the current track (null = not yet fetched or unavailable).
 // Populated asynchronously after session open; used to refine gapless/crossfade timing.
@@ -4423,17 +4486,20 @@ function _prewarmHandlePrecache(r) {
 async function _hoverPrewarmById(adamId, isVideo = false) {
     const mk = _mkInstance;
     if (!mk) return;
-    if (_hoverSessions.has(adamId) || _hoverInflight.has(adamId)) return;
-    _hoverInflight.add(adamId);
+    const key = _numericCatalogId(adamId) || String(adamId);
+    if (_hoverSessions.has(key) || _hoverInflight.has(key)) return;
+    const capsKey = _capsKey(isVideo);
+    _hoverInflight.add(key);
     try {
         const sf = mk.storefrontId ?? 'us';
         const sessResp = await fetch(`${ENGINE}/api/v1/playback`, {
             method:  'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                assetId:    adamId,
+                assetId:    key,
                 storefront: sf,
                 capabilities: _playbackCaps(isVideo),
+                precache:   false,
                 ...(isVideo ? { mvMaxHeight: _mvMaxHeight } : {}),
                 token:          mk.developerToken ?? '',
                 mediaUserToken: getMUT(),
@@ -4441,6 +4507,10 @@ async function _hoverPrewarmById(adamId, isVideo = false) {
         });
         if (!sessResp.ok) return;
         const sess = await sessResp.json();
+        if (capsKey !== _capsKey(isVideo)) {
+            if (sess?.sessionId) deleteSession(sess.sessionId);
+            return;
+        }
         // Evict oldest entry when at cap (Map preserves insertion order)
         if (_hoverSessions.size >= 4) {
             const oldest = _hoverSessions.keys().next().value;
@@ -4448,12 +4518,12 @@ async function _hoverPrewarmById(adamId, isVideo = false) {
             deleteSession(old.sessionId);
             _hoverSessions.delete(oldest);
         }
-        _hoverSessions.set(adamId, { sess, isVideo });
-        console.log(`[Kapple Music Hover] pre-warmed ${isVideo ? 'MV' : 'audio'} ${adamId} → ${sess.sessionId} codec=${sess.codec} dur=${(sess.durationMs/1000).toFixed(1)}s`);
+        _hoverSessions.set(key, { sess, isVideo, capsKey });
+        console.log(`[Kapple Music Hover] pre-warmed ${isVideo ? 'MV' : 'audio'} ${key} → ${sess.sessionId} codec=${sess.codec} dur=${(sess.durationMs/1000).toFixed(1)}s`);
     } catch (_) {
         // fire-and-forget; ignore all errors
     } finally {
-        _hoverInflight.delete(adamId);
+        _hoverInflight.delete(key);
     }
 }
 
@@ -4499,6 +4569,8 @@ function _installHoverPrewarm() {
     }, { capture: true, passive: true });
 }
 
+let _prewarmNextAlacInflight = null;
+
 async function _prewarmNextAlac() {
     const mk = _mkInstance;
     if (!mk) return;
@@ -4522,6 +4594,14 @@ async function _prewarmNextAlac() {
     if (nextItem?.type === 'music-videos' || nextItem?.type === 'musicVideo' ||
         nextItem?.type === 'library-music-videos') return;
     if ((!_engineCaps.lossless && !_wantAtmos()) || _streamingQuality === 'high-quality') return;
+
+    const wantCaps = _capsKey(false);
+    const nextKey = _numericCatalogId(nextAdamId) || String(nextAdamId);
+    if (_nextAlacSession && (_numericCatalogId(_nextAlacSession.adamId) || String(_nextAlacSession.adamId)) === nextKey && _nextAlacSession.capsKey === wantCaps) {
+        return;
+    }
+    if (_prewarmNextAlacInflight === nextKey) return;
+    _prewarmNextAlacInflight = nextKey;
 
     const nextName = nextItem?.attributes?.name ?? nextAdamId;
     console.log(`[Kapple Music Gapless] opening session for "${nextName}" (${nextAdamId}) attempt=${_nextAlacRetries + 1}`);
@@ -4551,23 +4631,34 @@ async function _prewarmNextAlac() {
         }
         const sess = await sessResp.json();
         const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
+        if (wantCaps !== _capsKey(false)) {
+            deleteSession(sess.sessionId);
+            return;
+        }
         if (sess.codec !== 'alac' && sess.codec !== 'atmos' && sess.codec !== 'ec-3') {
             console.log(`[Kapple Music Gapless] skipped — engine returned ${sess.codec} (not lossless/atmos) in ${elapsed}s — will not retry`);
             deleteSession(sess.sessionId);
             return;
         }
-        _nextAlacSession = { adamId: nextAdamId, sess };
-        // Also warm the track after next so a double-skip still hits cache.
+        if (_nextAlacSession && _nextAlacSession.sess.sessionId !== sess.sessionId) {
+            deleteSession(_nextAlacSession.sess.sessionId);
+        }
+        _nextAlacSession = { adamId: nextAdamId, sess, capsKey: wantCaps };
+        // Also warm session metadata for the track after next (precache:false avoids extra downloads).
         const afterId = (cur && _sessionItemIdx >= 0 && _sessionItemIdx + 2 < cur.items.length)
             ? cur.items[_sessionItemIdx + 2]
             : (items?.[pos + 2]?.playParams?.catalogId ?? items?.[pos + 2]?.attributes?.playParams?.catalogId ?? items?.[pos + 2]?.id);
-        if (afterId && afterId !== nextAdamId) _hoverPrewarmById(String(afterId), false);
+        const afterItem = afterId ? (items ?? []).find(it => _extractItemId(it) === String(afterId)) ?? items?.[pos + 2] : null;
+        const afterIsVideo = _isVideoId(afterId) || _isVideoType(afterItem?.type);
+        if (afterId && afterId !== nextAdamId && !afterIsVideo) _hoverPrewarmById(String(afterId), false);
         console.log(`[Kapple Music Gapless] session ready ${sess.sessionId} dur=${(sess.durationMs/1000).toFixed(1)}s in ${elapsed}s — kicking off disk cache download`);
         fetch(`${ENGINE}/api/v1/playback/${sess.sessionId}/precache`, { method: 'POST' })
             .then(_prewarmHandlePrecache)
             .catch(() => console.warn('[Kapple Music Gapless] precache request failed — VLC will download on first play'));
     } catch (e) {
         _prewarmScheduleRetry(`pre-warm error: ${e?.message}`);
+    } finally {
+        if (_prewarmNextAlacInflight === nextKey) _prewarmNextAlacInflight = null;
     }
 }
 
@@ -4771,12 +4862,16 @@ function _resetPlaybackState() {
     _currentAssetId = null;
     _earlyVlcSession = null;
     _earlyVlcLoadP = null;
+    if (_earlyVlcLoadCtrl) {
+        try { _earlyVlcLoadCtrl.abort(); } catch (_) {}
+        _earlyVlcLoadCtrl = null;
+    }
     _durationSec = 0;
     // Do NOT reset _losslessWaitDone here — it's a one-shot per DRM state change,
     // not per track. Resetting it would re-enable the 2.5 s wait on every skip.
-    // Keep the current badge until the next session reports its real rate.
-    // Clearing it on every click made the player chrome look idle while the
-    // next track was already loading.
+    // Clear the previous track's rate/depth immediately so a 44.1 ↔ 96 ↔ 192
+    // switch never pins a stale badge until the new engine session returns.
+    showQualityBadge(null);
 }
 
 async function _resolveSession(item, adamId, sf, mk) {
@@ -4785,32 +4880,46 @@ async function _resolveSession(item, adamId, sf, mk) {
     // later cross-container jump rebuilds the queue with the right descriptor.
     if (adamId) _itemTypes.set(adamId, isVideo ? 'music-videos' : 'songs');
     const losslessWanted = _engineCaps.lossless && _streamingQuality !== 'high-quality';
+    const wantCaps = _capsKey(isVideo);
     if (!isVideo && losslessWanted && _nextAlacSession?.adamId === adamId) {
-        const sess = _nextAlacSession.sess;
+        const { sess, capsKey } = _nextAlacSession;
         _nextAlacSession = null;
-        console.log(`[Kapple Music Gapless] ✓ HIT — using pre-warmed ${sess.sessionId} codec=${sess.codec} dur=${(sess.durationMs/1000).toFixed(1)}s (saved ~2–5s webplayback+CDN)`);
-        return sess;
+        if (!capsKey || capsKey === wantCaps) {
+            console.log(`[Kapple Music Gapless] ✓ HIT — using pre-warmed ${sess.sessionId} codec=${sess.codec} dur=${(sess.durationMs/1000).toFixed(1)}s (saved ~2–5s webplayback+CDN)`);
+            return sess;
+        }
+        deleteSession(sess.sessionId);
     }
     if (!isVideo && !losslessWanted && _nextAacSession?.adamId === adamId) {
-        const sess = _nextAacSession.sess;
+        const { sess, capsKey } = _nextAacSession;
         _nextAacSession = null;
-        console.log(`[Kapple Music Gapless AAC] ✓ HIT — using pre-warmed ${sess.sessionId} codec=${sess.codec} dur=${(sess.durationMs/1000).toFixed(1)}s`);
-        return sess;
+        if (!capsKey || capsKey === wantCaps) {
+            console.log(`[Kapple Music Gapless AAC] ✓ HIT — using pre-warmed ${sess.sessionId} codec=${sess.codec} dur=${(sess.durationMs/1000).toFixed(1)}s`);
+            return sess;
+        }
+        deleteSession(sess.sessionId);
     }
     if (isVideo && _nextMvSession?.adamId === adamId) {
-        const sess = _nextMvSession.sess;
+        const { sess, capsKey } = _nextMvSession;
         _nextMvSession = null;
-        console.log(`[Kapple Music Gapless MV] ✓ HIT — using pre-warmed ${sess.sessionId} dur=${(sess.durationMs/1000).toFixed(1)}s`);
-        return sess;
+        if (!capsKey || capsKey === wantCaps) {
+            console.log(`[Kapple Music Gapless MV] ✓ HIT — using pre-warmed ${sess.sessionId} dur=${(sess.durationMs/1000).toFixed(1)}s`);
+            return sess;
+        }
+        deleteSession(sess.sessionId);
     }
-    if (_hoverSessions.has(adamId)) {
-        const entry = _hoverSessions.get(adamId);
-        // Only use if the pre-warmed type matches (song vs MV) — same-ID conflicts are
-        // theoretically impossible but guard anyway to avoid handing a song session to MV.
-        if (entry.isVideo === isVideo) {
-            _hoverSessions.delete(adamId);
+    const hoverKey = _numericCatalogId(adamId) || String(adamId);
+    if (_hoverSessions.has(hoverKey)) {
+        const entry = _hoverSessions.get(hoverKey);
+        // Only use if the pre-warmed type and capability tier match.
+        if (entry.isVideo === isVideo && (!entry.capsKey || entry.capsKey === wantCaps)) {
+            _hoverSessions.delete(hoverKey);
             console.log(`[Kapple Music Hover] ✓ HIT — using hover pre-warmed ${isVideo ? 'MV' : 'audio'} ${entry.sess.sessionId} codec=${entry.sess.codec} dur=${(entry.sess.durationMs/1000).toFixed(1)}s`);
             return entry.sess;
+        }
+        if (entry.isVideo === isVideo) {
+            _hoverSessions.delete(hoverKey);
+            deleteSession(entry.sess.sessionId);
         }
     }
     if (isVideo) console.log(`[Kapple Music MV quality] opening ${adamId} with a ${_mvMaxHeight >= 2160 ? '4K (2160p)' : _mvMaxHeight + 'p'} limit`);
@@ -5080,6 +5189,7 @@ async function _setupVLCPath(mkAudio, sess, adamId, ctrl, t0) {
     const earlyLoadP = (_earlyVlcLoadP && _earlyVlcSession === _sessionId) ? _earlyVlcLoadP : null;
     _earlyVlcSession = null;
     _earlyVlcLoadP = null;
+    _earlyVlcLoadCtrl = null;
     const loadVlc = () => fetch(`${ENGINE}/api/v1/vlc/load`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -5092,7 +5202,8 @@ async function _setupVLCPath(mkAudio, sess, adamId, ctrl, t0) {
     const vlcLoadP = (async () => {
         if (earlyLoadP) {
             const earlyResp = await earlyLoadP.catch(() => null);
-            if (earlyResp?.ok) return earlyResp;
+            if (earlyResp && (earlyResp.ok || earlyResp.status === 409)) return earlyResp;
+            if (ctrl.signal.aborted) return null;
         }
         return loadVlc();
     })();
@@ -5203,12 +5314,9 @@ async function _setupVLCPath(mkAudio, sess, adamId, ctrl, t0) {
     };
 
     const vlcResp = await vlcLoadP;
+    if (ctrl.signal.aborted || !vlcResp || vlcResp.status === 409) return;
     if (!vlcResp.ok) throw new Error(`VLC load: ${await vlcResp.text()}`);
-    // Click pauses the previous track immediately so the old song cannot keep
-    // playing under the new title. LoadSource starts the new file; resume in
-    // case the pause landed after that load.
     _vlcPaused = false;
-    fetch(`${ENGINE}/api/v1/vlc/resume`, { method: 'POST' }).catch(() => {});
 
     // Every track opens unmuted at the remembered level. The player otherwise
     // keeps whatever the previous track left it at, including a mute or a 0.
@@ -5289,10 +5397,13 @@ async function _triggerDirectPlay(adamId, mk) {
     // We close it below, just before _setupMSEPath takes over the audio element.
 
     try {
-        const losslessWanted = _engineCaps.lossless && _streamingQuality !== 'high-quality';
-        if (_nextAlacSession && _nextAlacSession.adamId !== adamId) {
-            deleteSession(_nextAlacSession.sess.sessionId);
-            _nextAlacSession = null;
+        const wantNorm = _numericCatalogId(adamId) || String(adamId);
+        if (_nextAlacSession) {
+            const nextNorm = _numericCatalogId(_nextAlacSession.adamId) || String(_nextAlacSession.adamId);
+            if (nextNorm !== wantNorm) {
+                deleteSession(_nextAlacSession.sess.sessionId);
+                _nextAlacSession = null;
+            }
         }
         let sess = _takeWarmedSession(adamId);
         if (!sess) {
@@ -5309,7 +5420,12 @@ async function _triggerDirectPlay(adamId, mk) {
                     mediaUserToken: getMUT(),
                 }),
             });
-            if (genStale(myGen)) return;
+            if (genStale(myGen)) {
+                if (sessResp.ok) {
+                    sessResp.json().then(stale => { if (stale?.sessionId) deleteSession(stale.sessionId); }).catch(() => {});
+                }
+                return;
+            }
             if (!sessResp.ok) {
                 console.error('[Kapple Music DirectPlay] Session error:', sessResp.status);
                 _directPlayAdamId = null;
@@ -5318,7 +5434,10 @@ async function _triggerDirectPlay(adamId, mk) {
             }
             sess = await sessResp.json();
         }
-        if (genStale(myGen)) return;
+        if (genStale(myGen)) {
+            if (sess?.sessionId) deleteSession(sess.sessionId);
+            return;
+        }
         _broadcastNowPlaying();
 
         // libvlc plays to PipeWire, not through MusicKit's <audio> element.
@@ -5326,13 +5445,17 @@ async function _triggerDirectPlay(adamId, mk) {
         // so start VLC now and attach the dummy audio UI once MusicKit creates it.
         if (sess.codec !== 'aac' && sess.sessionId) {
             _sessionId = sess.sessionId;
-            _currentAssetId = adamId;
+            _currentAssetId = wantNorm;
             _earlyVlcSession = sess.sessionId;
             _vlcLive = true;
+            if (_earlyVlcLoadCtrl) { try { _earlyVlcLoadCtrl.abort(); } catch (_) {} }
+            _earlyVlcLoadCtrl = new AbortController();
+            const earlySignal = _earlyVlcLoadCtrl.signal;
             _earlyVlcLoadP = fetch(`${ENGINE}/api/v1/vlc/load`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ sessionId: sess.sessionId, assetId: adamId, startMs: 0 }),
+                signal: earlySignal,
             }).then(r => {
                 if (r.ok) console.log(`[Kapple Music DirectPlay] early VLC load ${adamId}`);
                 return r;
@@ -5352,9 +5475,11 @@ async function _triggerDirectPlay(adamId, mk) {
         }
         if (!mkAudio) {
             console.warn(`[Kapple Music DirectPlay] no audio element for ${adamId} — deferring to NPIDF`);
-            _hoverSessions.set(adamId, { sess, isVideo: false });
-            _directPlayAdamId = null;
-            setPlayState(PLAY_STATE.IDLE, 'direct:no-audio');
+            if (_earlyVlcSession !== sess.sessionId) {
+                _hoverSessions.set(wantNorm, { sess, isVideo: false, capsKey: _capsKey(false) });
+                _directPlayAdamId = null;
+                setPlayState(PLAY_STATE.IDLE, 'direct:no-audio');
+            }
             return;
         }
         if (!mkAudio.paused && !mkAudio.ended) mkAudio.pause();
@@ -5370,15 +5495,16 @@ async function _triggerDirectPlay(adamId, mk) {
         // Music videos still wait for NPIDF so the session is opened with video=true.
         if (sess.capabilities?.video) {
             _directPlayAdamId = null;
-            _hoverSessions.set(adamId, { sess, isVideo: true });
+            _hoverSessions.set(wantNorm, { sess, isVideo: true, capsKey: _capsKey(true) });
             setPlayState(PLAY_STATE.IDLE, 'direct:codec-fallback');
             if (_htcSkippedItem) {
                 const pendingItem = _htcSkippedItem;
                 _htcSkippedItem = null;
-                const pendingId = pendingItem?.playParams?.catalogId
+                const pendingId = _numericCatalogId(pendingItem)
+                    ?? pendingItem?.playParams?.catalogId
                     ?? pendingItem?.attributes?.playParams?.catalogId
                     ?? pendingItem?.id;
-                if (pendingId === adamId) handleTrackChange(pendingItem);
+                if (String(pendingId) === wantNorm) handleTrackChange(mk);
             }
             return;
         }
@@ -5388,7 +5514,7 @@ async function _triggerDirectPlay(adamId, mk) {
         if (sess.codec !== 'aac') {
             _sessionId      = sess.sessionId;
             _durationSec    = (sess.durationMs ?? 0) / 1000;
-            _currentAssetId = adamId;
+            _currentAssetId = wantNorm;
             _videoCodec     = null;
             _mvVideoHeights = [];
             console.log(`[Kapple Music DirectPlay] Session ${_sessionId} codec=${sess.codec} sr=${sess.sampleRate} bd=${sess.bitDepth} dur=${_durationSec.toFixed(1)}s +${((performance.now()-t0)/1000).toFixed(2)}s`);
@@ -5455,7 +5581,7 @@ function _htcConfirmDirectPlay(htcAdamId) {
     if (_directPlayGen && _directPlayGen !== _generation) return false;
     // Keep the confirm flags until the next reset. Clearing them on the first
     // NPIDF let a second track-change reopen the same song and restart VLC.
-    _currentAssetId   = htcAdamId;
+    _currentAssetId   = want;
     if (_savedAacApiRestore)      { _savedAacApiRestore(); _savedAacApiRestore = null; }
     if (_savedGateTracingCleanup) { _savedGateTracingCleanup(); _savedGateTracingCleanup = null; }
     if (_externalPlayGateTimer)   { clearTimeout(_externalPlayGateTimer); _externalPlayGateTimer = null; }
@@ -5941,10 +6067,17 @@ async function _deepLinkOpen(mk, intent) {
                         ?? first?.id
                         ?? null;
                 }).catch(() => null);
-                const cid = _numericCatalogId(await Promise.race([
-                    tracksP.then(ids => ids[0] || null),
-                    firstFromQueue,
-                ]));
+                const cid = _numericCatalogId(await new Promise(resolve => {
+                    let pending = 2;
+                    let settled = false;
+                    const onVal = (v) => {
+                        const n = _numericCatalogId(v);
+                        if (n && !settled) { settled = true; resolve(n); return; }
+                        if (--pending === 0 && !settled) { settled = true; resolve(null); }
+                    };
+                    tracksP.then(ids => onVal(ids[0] || null), () => onVal(null));
+                    firstFromQueue.then(onVal, () => onVal(null));
+                }));
                 if (cid) {
                     _clickAtMs = Date.now();
                     _triggerDirectPlay(cid, mk);
@@ -7313,8 +7446,9 @@ async function setup() {
         const targetItem = targetSongId
             ? (mk.queue?.items ?? []).find(it => _extractItemId(it) === targetSongId)
             : null;
+        const directAlreadyOwns = _directPlayOwns(targetSongId);
         if (targetItem) sendMprisMetadata(targetItem);
-        _beginClickPlayback(targetSongId, mk);
+        _beginClickPlayback(targetSongId, mk, null, { pauseVlc: !directAlreadyOwns });
 
         // Apply the destination immediately so a second skip does not reuse the
         // previous index while NPIDF is still in flight.
@@ -7323,7 +7457,6 @@ async function setup() {
 
         // A song-row click already started DirectPlay. Tearing the audio element
         // down here and opening the same track again is the old slow click path.
-        const directAlreadyOwns = _directPlayOwns(targetSongId);
         if (directAlreadyOwns) {
             console.log('[Kapple Music] _kappleGoto — DirectPlay already owns', targetSongId);
             // Keep the VLC engine and DirectPlay session. MusicKit still needs a
@@ -7335,7 +7468,7 @@ async function setup() {
                 _nativeSrcSet.call(_gotoAudio, '');
                 HTMLMediaElement.prototype.load.call(_gotoAudio);
             }
-            if (_optimisticNp) _paintOptimisticNowPlaying(_optimisticNp);
+            if (_optimisticNp && _optimisticNp.id === String(targetSongId)) _paintOptimisticNowPlaying(_optimisticNp);
             if (_gotoAudio) {
                 try { delete _gotoAudio.load;        } catch (_) {}
                 try { delete _gotoAudio.paused;      } catch (_) {}
@@ -7485,7 +7618,7 @@ async function setup() {
 
         // DirectPlay kept VLC running through the MusicKit queue change. Put the
         // dummy audio element and poll back into VLC mode so the UI clock stays live.
-        if (directAlreadyOwns && _vlcLive) {
+        if (directAlreadyOwns && _vlcLive && _directPlayOwns(targetSongId)) {
             const resumeAudio = getMKAudio();
             if (resumeAudio) {
                 _vlcMode = true;
@@ -8353,6 +8486,8 @@ async function setup() {
                 mk.setQueue = _mkApiSaved.setQueue;
                 mk.changeToMediaAtIndex = _mkApiSaved.changeToMediaAtIndex;
                 _mkApiSaved = null;
+                if (typeof _savedGateTracingCleanup === 'function') { _savedGateTracingCleanup(); _savedGateTracingCleanup = null; }
+                if (_externalPlayGateTimer) { clearTimeout(_externalPlayGateTimer); _externalPlayGateTimer = null; }
             }
             // MK's setQueue reuses the existing mkAudio element. It calls:
             //   mkAudio.src = ''  → fine
@@ -8785,8 +8920,7 @@ async function setup() {
         console.log('[NPIDF] fired item=' + (mk.nowPlayingItem?.attributes?.name || 'null') + ' allowCDN=' + _allowCDNTransition + ' kappleGotoTarget=' + _kappleGotoTarget);
         const npId = _numericCatalogId(mk.nowPlayingItem);
         if (_optimisticNp && npId && npId === _optimisticNp.id) {
-            _optimisticNp = null;
-            _optimisticNpHoldUntil = 0;
+            _clearOptimisticNowPlaying();
         }
         // During a controlled _kappleGoto transition, filter out spurious NPIDFs.
         // setQueue fires a null NPIDF (item === null) that must be fully suppressed —
@@ -8845,6 +8979,10 @@ async function setup() {
                 item = mk.nowPlayingItem;
                 if (item) break;
             }
+        }
+        if (item && _optimisticNp) {
+            const settledId = _numericCatalogId(item);
+            if (!settledId || settledId !== _optimisticNp.id) _clearOptimisticNowPlaying();
         }
         // Close the VLC CDN gate when a real track NPIDF arrives. Doing it here (after
         // the item poll) rather than in check(true) avoids restoring mk.play to the VLC
@@ -9012,12 +9150,26 @@ async function setup() {
             if (_vlcPaused) {
                 console.log('[Kapple Music VLC] playbackStateDidChange → playing → resume');
                 _vlcPaused = false;
-                fetch(`${ENGINE}/api/v1/vlc/resume`, { method: 'POST' }).catch(() => {});
+                if (_sessionId) {
+                    const sid = _sessionId;
+                    fetch(`${ENGINE}/api/v1/vlc/resume`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ sessionId: sid }),
+                    }).catch(() => {});
+                }
             }
         } else if (s === PS?.paused) {
             console.log('[Kapple Music VLC] playbackStateDidChange → paused → pause');
             _vlcPaused = true;
-            fetch(`${ENGINE}/api/v1/vlc/pause`, { method: 'POST' }).catch(() => {});
+            if (_sessionId) {
+                const sid = _sessionId;
+                fetch(`${ENGINE}/api/v1/vlc/pause`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ sessionId: sid }),
+                }).catch(() => {});
+            }
         }
     });
 
@@ -9974,7 +10126,10 @@ window.kappleGetQueueInfo = function () {
             });
             if (save) {
                 window.kappleBridge?.setTweak(prefKey, value);
-                if (prefKey === 'streaming-quality') _streamingQuality = value;
+                if (prefKey === 'streaming-quality') {
+                    _streamingQuality = value;
+                    _invalidateWarmedSessions();
+                }
                 onChange?.(value);
             }
         }
@@ -10730,6 +10885,7 @@ window.kappleGetQueueInfo = function () {
             setSQ('lossless');
             window.kappleBridge?.setTweak('streaming-quality', 'lossless');
             _streamingQuality = 'lossless';
+            _invalidateWarmedSessions();
         });
         if (!losslessUsable) { sqResetBtn.style.opacity = '0.38'; sqResetBtn.style.pointerEvents = 'none'; }
         // Wrap: greyed dropdown + always-active reset side by side.
@@ -10762,6 +10918,7 @@ window.kappleGetQueueInfo = function () {
                 setSQ(savedSQ);
                 _streamingQuality = savedSQ;
             }
+            _invalidateWarmedSessions();
             _onLosslessChange?.(v);
         });
         if (!losslessUsable) {
@@ -10782,6 +10939,7 @@ window.kappleGetQueueInfo = function () {
             _atmosPrefSet = true;
             _atmosEnabled = v;
             window.kappleBridge?.setTweak('atmos-enabled', v);
+            _invalidateWarmedSessions();
         });
         if (!losslessUsable || !_engineCaps.atmos) {
             atmosToggle.style.opacity = '0.38';

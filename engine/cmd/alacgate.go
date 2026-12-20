@@ -28,12 +28,13 @@ type audioCacheKey struct {
 }
 
 type alacGate struct {
-	mu   sync.Mutex
-	fg   audioCacheKey // cache writer the player is waiting on
-	held bool          // background writers park while true
-	wake chan struct{} // closed when held goes false; non-nil while held
-	seen int64         // bytes the foreground session has written since Foreground
-	gen  uint64        // invalidates the cap timer of a superseded Foreground call
+	mu      sync.Mutex
+	fg      audioCacheKey         // cache writer the player is waiting on
+	held    bool                  // background writers park while true
+	wake    chan struct{}         // closed when held goes false; non-nil while held
+	seen    int64                 // bytes the foreground session has written since Foreground
+	gen     uint64                // invalidates the cap timer of a superseded Foreground call
+	writers map[audioCacheKey]int // active download writers per cache key
 }
 
 func newALACGate() *alacGate { return &alacGate{} }
@@ -76,8 +77,37 @@ func (g *alacGate) setHeldLocked(h bool) {
 	}
 }
 
-// done is called when a download ends, successfully or not: a foreground that
-// finished or failed must not keep the others parked.
+// enterWriter records an active background download writer for key.
+func (g *alacGate) enterWriter(key audioCacheKey) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	if g.writers == nil {
+		g.writers = make(map[audioCacheKey]int)
+	}
+	g.writers[key]++
+	g.mu.Unlock()
+}
+
+// leaveWriter marks one writer for key finished and releases the hold only when
+// no other writer for the foreground key remains active.
+func (g *alacGate) leaveWriter(key audioCacheKey) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	if g.writers[key] > 0 {
+		g.writers[key]--
+	}
+	if key == g.fg && g.writers[key] == 0 {
+		g.setHeldLocked(false)
+	}
+	g.mu.Unlock()
+}
+
+// done is called when a foreground load exits without attaching a streaming
+// reader: a failed or aborted foreground must not keep the others parked.
 func (g *alacGate) done(key audioCacheKey) {
 	if g == nil {
 		return

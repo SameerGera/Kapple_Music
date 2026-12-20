@@ -137,26 +137,51 @@ type appleMusicProvider struct {
 	songs  map[string]cachedSong
 }
 
-const songCacheTTL = 2 * time.Minute
+const (
+	songCacheTTL = 2 * time.Minute
+	songCacheMax = 256
+)
 
 func (p *appleMusicProvider) songResp(ctx context.Context, storefront, id, language, token string) (*ampapi.SongResp, error) {
 	key := storefront + ":" + id + ":" + language
+	now := time.Now()
 	p.songMu.Lock()
-	if c, ok := p.songs[key]; ok && time.Now().Before(c.exp) {
-		resp := c.resp
-		p.songMu.Unlock()
-		return resp, nil
+	if c, ok := p.songs[key]; ok {
+		if now.Before(c.exp) {
+			resp := c.resp
+			p.songMu.Unlock()
+			return resp, nil
+		}
+		delete(p.songs, key)
 	}
 	p.songMu.Unlock()
 	resp, err := ampapi.GetSongRespContext(ctx, storefront, id, language, token)
 	if err != nil {
 		return nil, err
 	}
+	now = time.Now()
 	p.songMu.Lock()
 	if p.songs == nil {
 		p.songs = map[string]cachedSong{}
 	}
-	p.songs[key] = cachedSong{resp: resp, exp: time.Now().Add(songCacheTTL)}
+	if len(p.songs) >= songCacheMax {
+		for k, v := range p.songs {
+			if !now.Before(v.exp) {
+				delete(p.songs, k)
+			}
+		}
+		if len(p.songs) >= songCacheMax {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, v := range p.songs {
+				if oldestKey == "" || v.exp.Before(oldestExp) {
+					oldestKey, oldestExp = k, v.exp
+				}
+			}
+			delete(p.songs, oldestKey)
+		}
+	}
+	p.songs[key] = cachedSong{resp: resp, exp: now.Add(songCacheTTL)}
 	p.songMu.Unlock()
 	return resp, nil
 }
