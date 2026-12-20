@@ -341,6 +341,15 @@ let _ourBlobUrl   = null; // current blob URL we own; blocks MK from replacing i
 let _allowCDNTransition  = false; // temporarily lifted during changeToMediaAtIndex so MK can settle NPIDF
 let _externalPlayGateTimer = null; // safety reset timer for _allowCDNTransition
 let _kappleInGotoTransition = false; // true from _kappleGoto call until target NPIDF fires; blocks MK blob URLs
+let _kappleGotoSeq = 0; // monotonic sequence so a superseded _kappleGoto cannot clobber a newer transition
+let _vlcAudioAttach = null; // { sessionId, ctrl, attach(el), pending, attached } for active VLC session
+function _flushVlcAudioAttach(el) {
+    const slot = _vlcAudioAttach;
+    if (!slot || slot.ctrl?.signal?.aborted || !_vlcLive || slot.sessionId !== _sessionId) return false;
+    slot.pending = false;
+    slot.attach(el || getMKAudio());
+    return true;
+}
 let _mkApiSaved = null; // saved MK API methods during external-play gate window (VLC path)
 let _savedAacApiRestore = null; // restore fn for AAC-path MK API wrappers (setQueue/ctmi)
 let _savedGateTracingCleanup = null; // cleanup fn for audio/MK event tracing added during gate
@@ -433,15 +442,6 @@ function _recordItemTypes(mkItems) {
 }
 
 const _isVideoId = (id) => _itemTypes.get(id) === 'music-videos';
-
-function _sessionFlatIds() {
-    return _sessionContainers.flatMap(c => c.items);
-}
-function _sessionFlatIdx(ci, ii) {
-    let n = 0;
-    for (let i = 0; i < ci; i++) n += _sessionContainers[i].items.length;
-    return n + ii;
-}
 
 // Keep next/prev aligned with MusicKit's live queue. DirectPlay can start audio
 // before NPIDF rebuilds _sessionContainers, and a later NPIDF can replace a full
@@ -4860,6 +4860,7 @@ function _resetPlaybackState() {
     deleteSession(_sessionId);
     _sessionId      = null;
     _currentAssetId = null;
+    _vlcAudioAttach = null;
     _earlyVlcSession = null;
     _earlyVlcLoadP = null;
     if (_earlyVlcLoadCtrl) {
@@ -5166,24 +5167,12 @@ async function _setupMSEPath(mkAudio, sess, mk, ctrl, t0) {
 
 async function _setupVLCPath(mkAudio, sess, adamId, ctrl, t0) {
     _vlcTransport.reset(false);
-    _vlcMode = true;
-    window._kappleVlcMode = true; // expose for CDP diagnostics
-    _syncVLCControls();
-
-    // Keep mkAudio in a perpetual loading state via an open MediaSource.
-    // MK's state machine reads DOM events (playing, pause, timeupdate, ended)
-    // from this element; actual audio comes from libvlc → system sound device.
-    _allowCDNTransition = false;
+    const mySessionId = _sessionId;
     const _silentMs  = new MediaSource();
     const _silentUrl = URL.createObjectURL(_silentMs);
     _prevMs = null; _prevSb = null;
-    _nativeSrcSet.call(mkAudio, _silentUrl);
-    if (_nativeMutedSet) _nativeMutedSet.call(mkAudio, true);
-    delete mkAudio.load;
-    HTMLMediaElement.prototype.load.call(mkAudio);
-    mkAudio.load = () => {};
-
     _vlcLoading = true;
+
     // Start libvlc immediately; control proxies below install while the engine
     // attaches to the already-downloading cache file.
     const earlyLoadP = (_earlyVlcLoadP && _earlyVlcSession === _sessionId) ? _earlyVlcLoadP : null;
@@ -5193,7 +5182,7 @@ async function _setupVLCPath(mkAudio, sess, adamId, ctrl, t0) {
     const loadVlc = () => fetch(`${ENGINE}/api/v1/vlc/load`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: _sessionId, assetId: adamId, startMs: 0 }),
+        body: JSON.stringify({ sessionId: mySessionId, assetId: adamId, startMs: 0 }),
         signal: ctrl.signal,
     });
     // Early load starts audio before MusicKit's <audio> exists. Skipping the
@@ -5209,18 +5198,7 @@ async function _setupVLCPath(mkAudio, sess, adamId, ctrl, t0) {
     })();
 
     _vlcPaused = false;
-    _syncVLCControls();
-    Object.defineProperty(mkAudio, 'paused', {
-        get: () => _vlcPaused,
-        configurable: true,
-    });
-
     _vlcPosMs = 0;
-    Object.defineProperty(mkAudio, 'currentTime', {
-        get: () => _vlcPosMs / 1000,
-        set: () => {},
-        configurable: true,
-    });
 
     let _vlcVolume = _vlcVolPersist; // restore volume from previous track
     let _vlcMuted = false;
@@ -5229,6 +5207,7 @@ async function _setupVLCPath(mkAudio, sess, adamId, ctrl, t0) {
     let _vlcVolSetting = false;
     // Sound Check scales the posted volume by _scFactor (1.0 = off/no attenuation).
     let _vlcVolPostedAt = 0;
+    let _attachedEl = mkAudio;
     const _postVlcVol = (vol) => (_vlcVolPostedAt = performance.now(), fetch(`${ENGINE}/api/v1/vlc/volume`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ volume: Math.round(vol * _scFactor) }),
@@ -5240,7 +5219,8 @@ async function _setupVLCPath(mkAudio, sess, adamId, ctrl, t0) {
         if (_vlcVolSetting) return;
         _vlcVolSetting = true;
         try {
-            mkAudio.dispatchEvent(new Event('volumechange'));
+            const el = _attachedEl || mkAudio;
+            el?.dispatchEvent(new Event('volumechange'));
             _pushMiniStateRef?.();
         }
         finally { _vlcVolSetting = false; }
@@ -5258,65 +5238,150 @@ async function _setupVLCPath(mkAudio, sess, adamId, ctrl, t0) {
         _vlcUserMuted = _vlcMuted;
         _dispatchVolChange();
     };
-    Object.defineProperty(mkAudio, 'volume', {
-        get: () => _vlcVolume / 100,
-        set: (v) => {
-            if (_vlcVolSetting) return;
-            const newVol = Math.max(0, Math.min(200, Math.round(v * 100)));
-            if (newVol === _vlcVolume) return;
-            _vlcVolume = newVol;
-            _rememberVlcVolume(newVol);
-            _vlcMuted = (newVol === 0);
-            _vlcUserMuted = _vlcMuted;
-            _postVlcVol(_vlcMuted ? 0 : _vlcVolume);
-            _dispatchVolChange();
-        },
-        configurable: true,
-    });
-    Object.defineProperty(mkAudio, 'muted', {
-        get: () => _vlcMuted,
-        set: (v) => {
-            const isSpeakerAction = Boolean(
-                window.event?.isTrusted && (
-                    window.event?.composedPath?.().some(el =>
-                        el.matches?.('amp-volume-control, [data-testid*="volume" i], [aria-label*="volume" i], [aria-label*="mute" i]')
-                    ) ||
-                    (window.event?.type === 'keydown' && (window.event?.key === 'm' || window.event?.key === 'M' || window.event?.code === 'KeyM'))
-                )
-            );
-            if (!v) {
-                if (!_vlcMuted) return;
-                _vlcMuted = false;
-                _vlcUserMuted = false;
-                _vlcVolume = _vlcPreMuteVol || _vlcVolume || 100;
-                _rememberVlcVolume(_vlcVolume);
-                _postVlcVol(_vlcVolume);
-                _dispatchVolChange();
-            } else if (isSpeakerAction) {
-                _vlcMuted = true;
-                _vlcUserMuted = true;
-                _vlcPreMuteVol = _vlcVolume || 100;
-                _postVlcVol(0);
-                _dispatchVolChange();
-            }
-        },
-        configurable: true,
-    });
 
-    mkAudio.pause = () => {
-        // SDK cleanup/retry callbacks are observations, not user intent.
-        // Explicit mk.pause() already owns the native command.
-        if (_vlcTransport.desired !== true) return;
-        console.log(`[Kapple Music VLC] pause() → pause`);
-        _vlcPaused = true;
-        mkAudio.dispatchEvent(new Event('pause'));
-        _startLyricsFreeze(mkAudio);
+    let _vlcReady = false;
+    let _canplayHooked = false;
+    const _attachAudio = (targetEl) => {
+        const el = targetEl || getMKAudio() || mkAudio;
+        if (ctrl.signal.aborted || _sessionId !== mySessionId || !el) return;
+        _attachedEl = el;
+        _vlcMode = true;
+        window._kappleVlcMode = true; // expose for CDP diagnostics
+        _syncVLCControls();
+
+        // Keep mkAudio in a perpetual loading state via an open MediaSource.
+        // MK's state machine reads DOM events (playing, pause, timeupdate, ended)
+        // from this element; actual audio comes from libvlc → system sound device.
+        if (_nativeMutedSet) _nativeMutedSet.call(el, true);
+        if (el.src !== _silentUrl) {
+            delete el.load;
+            _nativeSrcSet.call(el, _silentUrl);
+            HTMLMediaElement.prototype.load.call(el);
+        }
+        el.load = () => {};
+
+        Object.defineProperty(el, 'paused', {
+            get: () => _vlcPaused,
+            configurable: true,
+        });
+        Object.defineProperty(el, 'currentTime', {
+            get: () => _vlcPosMs / 1000,
+            set: () => {},
+            configurable: true,
+        });
+        Object.defineProperty(el, 'volume', {
+            get: () => _vlcVolume / 100,
+            set: (v) => {
+                if (_vlcVolSetting) return;
+                const newVol = Math.max(0, Math.min(200, Math.round(v * 100)));
+                if (newVol === _vlcVolume) return;
+                _vlcVolume = newVol;
+                _rememberVlcVolume(newVol);
+                _vlcMuted = (newVol === 0);
+                _vlcUserMuted = _vlcMuted;
+                _postVlcVol(_vlcMuted ? 0 : _vlcVolume);
+                _dispatchVolChange();
+            },
+            configurable: true,
+        });
+        Object.defineProperty(el, 'muted', {
+            get: () => _vlcMuted,
+            set: (v) => {
+                const isSpeakerAction = Boolean(
+                    window.event?.isTrusted && (
+                        window.event?.composedPath?.().some(node =>
+                            node.matches?.('amp-volume-control, [data-testid*="volume" i], [aria-label*="volume" i], [aria-label*="mute" i]')
+                        ) ||
+                        (window.event?.type === 'keydown' && (window.event?.key === 'm' || window.event?.key === 'M' || window.event?.code === 'KeyM'))
+                    )
+                );
+                if (!v) {
+                    if (!_vlcMuted) return;
+                    _vlcMuted = false;
+                    _vlcUserMuted = false;
+                    _vlcVolume = _vlcPreMuteVol || _vlcVolume || 100;
+                    _rememberVlcVolume(_vlcVolume);
+                    _postVlcVol(_vlcVolume);
+                    _dispatchVolChange();
+                } else if (isSpeakerAction) {
+                    _vlcMuted = true;
+                    _vlcUserMuted = true;
+                    _vlcPreMuteVol = _vlcVolume || 100;
+                    _postVlcVol(0);
+                    _dispatchVolChange();
+                }
+            },
+            configurable: true,
+        });
+        el.pause = () => {
+            // SDK cleanup/retry callbacks are observations, not user intent.
+            // Explicit mk.pause() already owns the native command.
+            if (_vlcTransport.desired !== true) return;
+            console.log(`[Kapple Music VLC] pause() → pause`);
+            _vlcPaused = true;
+            el.dispatchEvent(new Event('pause'));
+            _startLyricsFreeze(el);
+        };
+
+        installPlayProxy(el);
+        attachSlot.attached = true;
+
+        if (_vlcReady) {
+            if (!_canplayHooked) {
+                _canplayHooked = true;
+                el.addEventListener('canplay', () => {
+                    if (!ctrl.signal.aborted && _vlcMode && _vlcTransport.desired !== true) {
+                        _vlcPaused = false;
+                        el.dispatchEvent(new Event('playing'));
+                        if (_vlcLoading) el.dispatchEvent(new Event('waiting'));
+                    }
+                }, { once: true });
+                el.dispatchEvent(new Event('canplay'));
+            } else if (_vlcPaused) {
+                el.dispatchEvent(new Event('pause'));
+            } else {
+                el.dispatchEvent(new Event('playing'));
+                if (_vlcLoading) el.dispatchEvent(new Event('waiting'));
+            }
+            startVLCPoll(el);
+        }
     };
+
+    const attachSlot = { sessionId: mySessionId, ctrl, attach: _attachAudio, pending: false, attached: false };
+    _vlcAudioAttach = attachSlot;
+
+    ctrl.signal.addEventListener('abort', () => {
+        if (_vlcAudioAttach?.ctrl === ctrl) _vlcAudioAttach = null;
+        unbridgeDuration();
+        stopVLCPoll();
+        _stopLyricsFreeze();
+        _vlcLoading = false;
+        URL.revokeObjectURL(_silentUrl);
+        for (const el of new Set([mkAudio, _attachedEl])) {
+            if (!el) continue;
+            try { delete el.paused; } catch (_) {}
+            try { delete el.currentTime; } catch (_) {}
+            try { delete el.volume; } catch (_) {}
+            try { delete el.muted; } catch (_) {}
+            try { delete el.pause; } catch (_) {}
+        }
+        _vlcPaused = false;
+    }, { once: true });
+
+    // During a cross-album _kappleGoto transition, keep the CDN gate open and
+    // leave mkAudio clean so MusicKit's setQueue/play can fire NPIDF. libVLC
+    // still opens immediately above so PipeWire playback starts right away.
+    if (!_kappleInGotoTransition) {
+        _allowCDNTransition = false;
+        _attachAudio(mkAudio);
+    } else {
+        attachSlot.pending = true;
+    }
 
     const vlcResp = await vlcLoadP;
     if (ctrl.signal.aborted || !vlcResp || vlcResp.status === 409) return;
     if (!vlcResp.ok) throw new Error(`VLC load: ${await vlcResp.text()}`);
-    _vlcPaused = false;
+    if (_vlcTransport.desired !== true) _vlcPaused = false;
 
     // Every track opens unmuted at the remembered level. The player otherwise
     // keeps whatever the previous track left it at, including a mute or a 0.
@@ -5325,36 +5390,25 @@ async function _setupVLCPath(mkAudio, sess, adamId, ctrl, t0) {
 
     if (ctrl.signal.aborted) return;
 
-    mkAudio.addEventListener('canplay', () => {
-        if (!ctrl.signal.aborted) {
-            _vlcPaused = false;
-            mkAudio.dispatchEvent(new Event('playing'));
-            if (_vlcLoading) mkAudio.dispatchEvent(new Event('waiting'));
-        }
-    }, { once: true });
-    mkAudio.dispatchEvent(new Event('canplay'));
-
+    _vlcReady = true;
     if (_pendingVLCIntent !== null) {
         const paused = _pendingVLCIntent; _pendingVLCIntent = null;
         await _requestVLCTransport(paused);
-        if (paused) mkAudio.dispatchEvent(new Event('pause'));
+        if (paused && !ctrl.signal.aborted && !_kappleInGotoTransition) {
+            (_attachedEl || mkAudio).dispatchEvent(new Event('pause'));
+        }
     }
-    startVLCPoll(mkAudio);
-    console.log(`[Kapple Music Engine] VLC playing +${((performance.now()-t0)/1000).toFixed(2)}s`);
+    if (ctrl.signal.aborted) return;
 
-    ctrl.signal.addEventListener('abort', () => {
-        unbridgeDuration();
-        stopVLCPoll();
-        _stopLyricsFreeze();
-        _vlcLoading = false;
-        URL.revokeObjectURL(_silentUrl);
-        delete mkAudio.paused;
-        delete mkAudio.currentTime;
-        delete mkAudio.volume;
-        delete mkAudio.muted;
-        delete mkAudio.pause;
-        _vlcPaused = false;
-    }, { once: true });
+    if (!_kappleInGotoTransition) {
+        _allowCDNTransition = false;
+        attachSlot.pending = false;
+        _attachAudio(getMKAudio() || mkAudio);
+        console.log(`[Kapple Music Engine] VLC playing +${((performance.now()-t0)/1000).toFixed(2)}s`);
+    } else {
+        attachSlot.pending = true;
+        console.log(`[Kapple Music Engine] VLC playing (deferring mkAudio attach until goto settles) +${((performance.now()-t0)/1000).toFixed(2)}s`);
+    }
 }
 
 // Fast-path: start engine session + MSE immediately at click time, before NPIDF fires.
@@ -5482,15 +5536,17 @@ async function _triggerDirectPlay(adamId, mk) {
             }
             return;
         }
-        if (!mkAudio.paused && !mkAudio.ended) mkAudio.pause();
-        // The pause above goes through our MSE override which sets _msePaused=true.
-        // This is a programmatic track-switch pause, not a user pause — clear it so
-        // MK's subsequent play() call (after setQueue resolves) is not blocked.
-        _msePaused = false;
-        // Do NOT override mkAudio.load — MK needs to call load() to advance its internal state
-        // machine and fire NPIDF (which updates the UI). We let CDN go through up to _setupMSEPath,
-        // where we close the gate and replace the CDN src with our blob URL.
-        installPlayProxy(mkAudio);
+        if (!_kappleInGotoTransition) {
+            if (!mkAudio.paused && !mkAudio.ended) mkAudio.pause();
+            // The pause above goes through our MSE override which sets _msePaused=true.
+            // This is a programmatic track-switch pause, not a user pause — clear it so
+            // MK's subsequent play() call (after setQueue resolves) is not blocked.
+            _msePaused = false;
+            // Do NOT override mkAudio.load — MK needs to call load() to advance its internal state
+            // machine and fire NPIDF (which updates the UI). We let CDN go through up to _setupMSEPath,
+            // where we close the gate and replace the CDN src with our blob URL.
+            installPlayProxy(mkAudio);
+        }
 
         // Music videos still wait for NPIDF so the session is opened with video=true.
         if (sess.capabilities?.video) {
@@ -5522,7 +5578,7 @@ async function _triggerDirectPlay(adamId, mk) {
             bridgeDuration(mk, _durationSec);
             _slInitForTrack(adamId);
             _broadcastNowPlaying();
-            _allowCDNTransition = false;
+            if (!_kappleInGotoTransition) _allowCDNTransition = false;
             _vlcLive = true;
             _abortCtrl = new AbortController();
             setPlayState(PLAY_STATE.STREAMING, `direct:alac:${adamId}`);
@@ -5548,7 +5604,7 @@ async function _triggerDirectPlay(adamId, mk) {
 
         // Close CDN gate now — MK has had ~1s to fire NPIDF via its CDN URL.
         // _setupMSEPath will set our blob URL, overriding whatever MK set on audio.src.
-        _allowCDNTransition = false;
+        if (!_kappleInGotoTransition) _allowCDNTransition = false;
         setPlayState(PLAY_STATE.CDN_SETTLING, `direct:${adamId}`);
 
         _abortCtrl = new AbortController();
@@ -5624,6 +5680,7 @@ async function handleTrackChange(mk) {
         ?? item.playParams?.id
         ?? item.attributes?.playParams?.id;
     if (_htcConfirmDirectPlay(_htcAdamId)) {
+        if (!_kappleInGotoTransition) _flushVlcAudioAttach(getMKAudio());
         _htcSkippedItem = item; // codec-fallback in _triggerDirectPlay will retry if ALAC/MV
         return;
     }
@@ -7430,16 +7487,16 @@ async function setup() {
     // Navigate to container ci, item ii within that container.
     async function _kappleGoto(ci, ii) {
         if (_kappleAdvancing) { console.log('[Kapple Music] _kappleGoto busy, ignoring ci=', ci, 'ii=', ii); return; }
+        const mySeq = ++_kappleGotoSeq;
         _kappleAdvancing = true;
         _kappleTransitioning = true;
         _kappleLastGotoMs = performance.now(); // open 1s suppression window for error dialog
         _kappleNavInternal = true;
         _kapplePendingCI = ci;
         _kapplePendingII = ii;
-        const targetFlat = _sessionFlatIdx(ci, ii);
-        _kappleGotoTarget = targetFlat;
+        _kappleGotoTarget = ii;
         _kappleInGotoTransition = true;
-        console.log('[Kapple Music] _kappleGoto ci=', ci, 'ii=', ii, 'flat=', targetFlat);
+        console.log('[Kapple Music] _kappleGoto ci=', ci, 'ii=', ii);
 
         // MPRIS pre-update: find target item in current MK queue by song ID.
         const targetSongId = _sessionContainers[ci]?.items[ii];
@@ -7517,6 +7574,7 @@ async function setup() {
             // the transition. While in VLC mode, mk.play() calls vlc/resume for the OLD
             // track, which prevents MK's changeToMediaAtIndex from advancing the queue.
             _vlcMode = false;
+            _allowCDNTransition = true;
 
             // Open the next session and start audio immediately. changeToMediaAtIndex
             // still updates MusicKit/UI, but skip latency no longer waits for NPIDF.
@@ -7531,6 +7589,7 @@ async function setup() {
         // _kappleAdvancing itself is released right after ctmi below, so this only cleans up
         // the remaining NPIDF-tracking flags (_kappleGotoTarget, _kappleNavInternal, pending coords).
         _kappleAdvancingTimer = setTimeout(() => {
+            if (mySeq !== _kappleGotoSeq) return;
             _kappleGotoTarget = null;
             _kappleGotoTargetId = null;
             _kappleInGotoTransition = false;
@@ -7539,6 +7598,7 @@ async function setup() {
             _kappleNavInternal = false;
             _kapplePendingCI = -1;
             _kapplePendingII = -1;
+            if (_vlcLive && !(_vlcMode && _vlcPollTimer)) _flushVlcAudioAttach(getMKAudio());
             // Belt-and-suspenders: also clear advancing in case ctmi truly never fired.
             _clearAdvancing();
         }, 6000);
@@ -7557,23 +7617,32 @@ async function setup() {
         // the item is already in MK's queue. If MK is already at that position, ctmi alone
         // is a no-op and nowPlayingItemDidChange never fires, leaving the player stuck.
         const targetIsVideo = _isVideoId(targetSongId);
+        let sqFailed = false;
         if (mkDirectIdx >= 0 && !targetIsVideo) {
             _kappleGotoTarget = mkDirectIdx;
             _kappleGotoTargetId = targetSongId ?? null;
-            await mk.changeToMediaAtIndex(mkDirectIdx).catch(() => {});
+            await mk.changeToMediaAtIndex(mkDirectIdx).catch(err => {
+                console.warn('[Kapple Music] _kappleGoto ctmi failed:', err?.message || err);
+            });
         } else {
-            const allIds = _sessionFlatIds();
-            if (!allIds.length) {
-                clearTimeout(_kappleAdvancingTimer);
-                _clearAdvancing();
-                _kappleGotoTarget = null;
-                _kappleGotoTargetId = null;
-                _kappleInGotoTransition = false;
-                _allowCDNTransition = false;
-                _kappleTransitioning = false;
-                _kappleNavInternal = false;
-                _kapplePendingCI = -1;
-                _kapplePendingII = -1;
+            // Replace MK's queue with the target container only (Spotify-style context
+            // switch). Concatenating all visited containers via _sessionFlatIds put the
+            // old album at index 0, triggered spurious NPIDFs, and grew setQueue forever.
+            const containerIds = _sessionContainers[ci]?.items?.slice() ?? [];
+            if (!containerIds.length) {
+                if (mySeq === _kappleGotoSeq) {
+                    clearTimeout(_kappleAdvancingTimer);
+                    _clearAdvancing();
+                    _kappleGotoTarget = null;
+                    _kappleGotoTargetId = null;
+                    _kappleInGotoTransition = false;
+                    _allowCDNTransition = false;
+                    _kappleTransitioning = false;
+                    _kappleNavInternal = false;
+                    _kapplePendingCI = -1;
+                    _kapplePendingII = -1;
+                    if (_vlcLive && !(_vlcMode && _vlcPollTimer)) _flushVlcAudioAttach(getMKAudio());
+                }
                 return;
             }
             // {songs:[...]} can only carry catalog songs. A music-video ID sent that way
@@ -7585,23 +7654,41 @@ async function setup() {
             // list and queue the songs normally. Using a bare {song:id} descriptor let MK
             // append the whole album and jump to its first track, so clicking track 6 of an
             // album played track 1 whenever a music video had been played earlier.
-            const songIds = targetIsVideo ? allIds : allIds.filter(id => !_isVideoId(id));
+            const songIds = targetIsVideo ? containerIds : containerIds.filter(id => !_isVideoId(id));
             const songIdx = targetIsVideo ? -1 : songIds.indexOf(targetSongId);
             if (targetIsVideo) {
                 const desc = { musicVideo: targetSongId };
                 console.log('[Kapple Music] _kappleGoto mixed/MV session — targeted setQueue ' + JSON.stringify(desc));
                 _kappleGotoTarget = 0;
                 _kappleGotoTargetId = targetSongId ?? null;
-                await mk.setQueue(desc).catch(() => {});
-                await mk.changeToMediaAtIndex(0).catch(() => {});
-            } else if (songIdx >= 0 && songIds.length !== allIds.length) {
+                try {
+                    await mk.setQueue(desc);
+                } catch (err) {
+                    sqFailed = true;
+                    console.warn('[Kapple Music] _kappleGoto MV setQueue failed:', err?.message || err);
+                }
+                if (!sqFailed && mySeq === _kappleGotoSeq) {
+                    await mk.changeToMediaAtIndex(0).catch(err => {
+                        console.warn('[Kapple Music] _kappleGoto MV ctmi failed:', err?.message || err);
+                    });
+                }
+            } else if (songIdx >= 0 && songIds.length !== containerIds.length) {
                 console.log('[Kapple Music] _kappleGoto mixed session — songs only, idx=' + songIdx + ' of ' + songIds.length);
                 _kappleGotoTarget = songIdx;
                 _kappleGotoTargetId = targetSongId ?? null;
-                await mk.setQueue({ songs: songIds }).catch(() => {});
-                await mk.changeToMediaAtIndex(songIdx).catch(() => {});
+                try {
+                    await mk.setQueue({ songs: songIds });
+                } catch (err) {
+                    sqFailed = true;
+                    console.warn('[Kapple Music] _kappleGoto mixed setQueue failed:', err?.message || err);
+                }
+                if (!sqFailed && mySeq === _kappleGotoSeq) {
+                    await mk.changeToMediaAtIndex(songIdx).catch(err => {
+                        console.warn('[Kapple Music] _kappleGoto mixed ctmi failed:', err?.message || err);
+                    });
+                }
             } else {
-                const targetIdx = Math.max(0, Math.min(targetFlat, allIds.length - 1));
+                const targetIdx = Math.max(0, Math.min(ii, containerIds.length - 1));
                 _kappleGotoTarget = targetIdx;
                 _kappleGotoTargetId = targetSongId ?? null;
                 // Use setQueue+play() rather than setQueue+ctmi. ctmi hangs when MK tries to
@@ -7609,23 +7696,49 @@ async function setup() {
                 // on ALAC tracks). play() fires NPIDF as soon as MK accepts the queue start
                 // position without waiting for the full audio pipeline to settle.
                 const sqDesc = targetSongId
-                    ? { songs: allIds, startWith: { id: targetSongId } }
-                    : { songs: allIds };
-                await mk.setQueue(sqDesc).catch(() => {});
-                await mk.play().catch(() => {});
+                    ? { songs: containerIds, startWith: { id: targetSongId } }
+                    : { songs: containerIds };
+                try {
+                    await mk.setQueue(sqDesc);
+                } catch (err) {
+                    sqFailed = true;
+                    console.warn('[Kapple Music] _kappleGoto setQueue failed:', err?.message || err);
+                }
+                if (!sqFailed && mySeq === _kappleGotoSeq) {
+                    const qAfter = mk.queue?.items ?? [];
+                    const qIdx = targetSongId ? qAfter.findIndex(it => _extractItemId(it) === targetSongId) : -1;
+                    if (qIdx >= 0 && (mk.queue?.position ?? -1) !== qIdx && _extractItemId(mk.nowPlayingItem) !== targetSongId) {
+                        await mk.changeToMediaAtIndex(qIdx).catch(err => {
+                            console.warn('[Kapple Music] _kappleGoto ctmi failed:', err?.message || err);
+                        });
+                    } else {
+                        await mk.play().catch(err => {
+                            console.warn('[Kapple Music] _kappleGoto play failed:', err?.message || err);
+                        });
+                    }
+                }
             }
         }
 
-        // DirectPlay kept VLC running through the MusicKit queue change. Put the
-        // dummy audio element and poll back into VLC mode so the UI clock stays live.
-        if (directAlreadyOwns && _vlcLive && _directPlayOwns(targetSongId)) {
-            const resumeAudio = getMKAudio();
-            if (resumeAudio) {
-                _vlcMode = true;
-                window._kappleVlcMode = true;
-                installPlayProxy(resumeAudio);
-                startVLCPoll(resumeAudio);
-            }
+        if (mySeq !== _kappleGotoSeq) return;
+        if (sqFailed && _kappleInGotoTransition) {
+            _kappleGotoTarget = null;
+            _kappleGotoTargetId = null;
+            _kappleInGotoTransition = false;
+            _allowCDNTransition = false;
+            _kappleTransitioning = false;
+            _kappleNavInternal = false;
+            _kapplePendingCI = -1;
+            _kapplePendingII = -1;
+            clearTimeout(_kappleAdvancingTimer);
+            _kappleAdvancingTimer = null;
+        }
+
+        // DirectPlay kept VLC running through the MusicKit queue change. Once the
+        // transition has settled (or setQueue failed), re-attach the dummy audio
+        // element overrides and poll so playback and UI clock keep running.
+        if (!_kappleInGotoTransition && _vlcLive && _directPlayOwns(targetSongId) && !(_vlcMode && _vlcPollTimer)) {
+            _flushVlcAudioAttach(getMKAudio());
         }
 
         // ctmi has been sent — release the advancing lock immediately so rapid prev/next
@@ -7791,6 +7904,81 @@ async function setup() {
             .map(t => t.cid)
             .filter(id => id && /^\d{6,}$/.test(id))
         ).catch(() => []);
+    }
+
+    function _isAlbumQueueDesc(desc) {
+        if (!desc) return false;
+        if (desc.albums?.length === 1 && typeof desc.albums[0] === 'string') return true;
+        if (typeof desc.album === 'string' && /^\d{6,}$/.test(desc.album)) return true;
+        if (desc.startWith?.type === 'albums' && _normalizeStartId(desc)) return true;
+        if (typeof desc.url === 'string' && /\/album\/[^/?#]+\/\d{6,}/.test(desc.url) && desc.startWith?.id) return true;
+        return false;
+    }
+
+    async function _resolveAlbumTrackIds(desc, mkInst) {
+        if (!desc) return null;
+        const startWithLid = desc.startWith?.id ?? null;
+        const swType = desc.startWith?.type;
+
+        // Library album descriptor: try local engine DB first, then MK REST API.
+        if (desc.albums?.length === 1 && typeof desc.albums[0] === 'string' && desc.albums[0].startsWith('l.')) {
+            const albumId = desc.albums[0];
+            const cached = await Promise.race([
+                fetch(`${ENGINE}/api/v1/library/albums/${encodeURIComponent(albumId)}/tracks`)
+                    .then(r => r.ok ? r.json() : null).catch(() => null),
+                new Promise(res => setTimeout(() => res(null), 3000)),
+            ]);
+            const cachedTracks = cached?.tracks || [];
+            const cachedIds = cachedTracks.map(t => t.cid).filter(id => id && /^\d{6,}$/.test(id));
+            if (cachedIds.length > 0) {
+                const startCid = startWithLid
+                    ? (cachedTracks.find(t => t.lid === startWithLid) || {}).cid
+                    : (_pendingExternalClickCatalogId || null);
+                return { ids: cachedIds, startId: startCid || cachedIds[0] };
+            }
+            if (!mkInst?.api?.music) return null;
+            const items = await mkInst.api.music(`/v1/me/library/albums/${encodeURIComponent(albumId)}/tracks`, { limit: 100 })
+                .then(res => res?.data?.data || []).catch(() => []);
+            const directIds = items.map(item => {
+                const pp = item?.attributes?.playParams;
+                return pp?.catalogId || (pp?.isLibrary ? null : pp?.id) || null;
+            }).filter(id => id && /^\d{6,}$/.test(id));
+            if (!directIds.length) return null;
+            const cacheTracks = items.map(item => ({
+                id: item.id,
+                attributes: item.attributes,
+                relationships: item.relationships || {},
+            }));
+            fetch(`${ENGINE}/api/v1/library/ingest`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ songs: cacheTracks, albums: [], playlists: {}, playlistTracks: {} }),
+            }).catch(() => {});
+            const startCid = startWithLid
+                ? (() => {
+                    const match = items.find(item => item.id === startWithLid);
+                    const pp = match?.attributes?.playParams;
+                    return pp?.catalogId || (pp?.isLibrary ? null : pp?.id) || null;
+                })()
+                : (_pendingExternalClickCatalogId || null);
+            return { ids: directIds, startId: startCid || directIds[0] };
+        }
+
+        // Catalog album descriptors: {album}, {albums:[id]}, {startWith:{type:'albums'}}, or {url:/album/.../id, startWith}.
+        const albumUrlId = typeof desc.url === 'string'
+            ? desc.url.match(/\/album\/[^/?#]+\/(\d{6,})/)?.[1]
+            : null;
+        const albumId = (swType === 'albums' ? _normalizeStartId(desc) : null)
+            || (typeof desc.album === 'string' && /^\d{6,}$/.test(desc.album) ? desc.album : null)
+            || (desc.albums?.length === 1 && /^\d{6,}$/.test(desc.albums[0]) ? desc.albums[0] : null)
+            || albumUrlId;
+        if (!albumId || !mkInst?.api?.music || !mkInst?.storefrontId) return null;
+        const items = await mkInst.api.music(`/v1/catalog/${mkInst.storefrontId}/albums/${encodeURIComponent(albumId)}/tracks`, { limit: 100 })
+            .then(res => res?.data?.data || []).catch(() => []);
+        const trackIds = items.map(item => item?.id).filter(id => id && /^\d{6,}$/.test(id));
+        if (!trackIds.length) return null;
+        const requestedStart = swType === 'albums' ? null : _normalizeStartId(desc);
+        const startId = (requestedStart && trackIds.includes(requestedStart)) ? requestedStart : trackIds[0];
+        return { ids: trackIds, startId };
     }
 
     // Grey out next/previous transport buttons when no track to go to.
@@ -8712,10 +8900,15 @@ async function setup() {
                         mk.changeToMediaAtIndex = _mkApiSaved.changeToMediaAtIndex;
                         _mkApiSaved = null;
                     }
+                    if (typeof _savedGateTracingCleanup === 'function') { _savedGateTracingCleanup(); _savedGateTracingCleanup = null; }
+                    if (_externalPlayGateTimer) { clearTimeout(_externalPlayGateTimer); _externalPlayGateTimer = null; }
                     _allowCDNTransition = true;
                     const albumUrlId = typeof desc?.url === 'string'
                         ? desc.url.match(/\/album\/[^/?#]+\/(\d{6,})/)?.[1]
                         : null;
+                    const albumExpandId = albumUrlId
+                        || (typeof desc?.album === 'string' && /^\d{6,}$/.test(desc.album) ? desc.album : null)
+                        || (desc?.albums?.length === 1 && /^\d{6,}$/.test(desc.albums[0]) ? desc.albums[0] : null);
                     // Seed the album from the visible track list so skip/next and
                     // the MusicKit queue have every song. A one-song queue made
                     // the first click play, then left skip and later row clicks
@@ -8725,8 +8918,8 @@ async function setup() {
                         .filter(Boolean);
                     const seedIds = pageIds.includes(ownedId) ? pageIds : [ownedId];
                     const gotoP = _ownedGoto(seedIds, ownedId, 'vlc/click-owned', null);
-                    if (seedIds.length < 2 && albumUrlId && mk.api?.music) {
-                        mk.api.music(`/v1/catalog/${mk.storefrontId}/albums/${encodeURIComponent(albumUrlId)}/tracks`, { limit: 100 })
+                    if (seedIds.length < 2 && albumExpandId && mk.api?.music) {
+                        mk.api.music(`/v1/catalog/${mk.storefrontId}/albums/${encodeURIComponent(albumExpandId)}/tracks`, { limit: 100 })
                             .then(res => res?.data?.data || [])
                             .catch(() => [])
                             .then(items => {
@@ -8743,40 +8936,76 @@ async function setup() {
                     }
                     return gotoP;
                 }
-                // Can't resolve to a specific track. Tear VLC down BEFORE letting MK run
-                // setQueue — otherwise VLC keeps playing while MK rebuilds the queue,
-                // corrupting the container index mapping and causing wrong-track navigation.
-                // After teardown, handleTrackChange re-enters lossless mode on next NPIDF.
-                console.log('[Kapple Music VLC] passthrough with teardown — handing off to MK');
-                const _origSQ = _mkApiSaved.setQueue;
-                if (_externalPlayGateTimer) { clearTimeout(_externalPlayGateTimer); _externalPlayGateTimer = null; }
-                stopVLCPoll();
-                unbridgeDuration();
-                // Stop VLC subprocess immediately so it doesn't compete with MK's incoming media.
-                // Awaited below, before MK's setQueue runs, so VLC is silent when MK's media starts.
-                const _vlcStopped = leaveLossless({
-                    live: true, nextMode: 'aac',
-                    stop: () => fetch(ENGINE + '/api/v1/vlc/stop', { method: 'POST' }),
-                }).then(r => { if (r.ok) _vlcLive = false; });
-                deleteSession(_sessionId);
-                _sessionId = null; _currentAssetId = null; _durationSec = 0;
-                showQualityBadge(null);
-                _vlcMode = false;
-                const _ae = document.getElementById('apple-music-player');
-                if (_ae) {
-                    for (const _p of ['load','paused','currentTime','volume','muted','pause','play']) {
-                        try { delete _ae[_p]; } catch (_) {}
+                const _vlcCloseGate = () => {
+                    if (_externalPlayGateTimer) { clearTimeout(_externalPlayGateTimer); _externalPlayGateTimer = null; }
+                    if (_mkApiSaved) {
+                        mk.play = _mkApiSaved.play;
+                        mk.setQueue = _mkApiSaved.setQueue;
+                        mk.changeToMediaAtIndex = _mkApiSaved.changeToMediaAtIndex;
+                        _mkApiSaved = null;
                     }
-                    // Stop VLC audio from competing with MK's incoming media
-                    try { _ae.pause(); _ae.src = ''; _ae.load(); } catch (_) {}
+                    if (typeof _savedGateTracingCleanup === 'function') { _savedGateTracingCleanup(); _savedGateTracingCleanup = null; }
+                    _pendingExternalClickCatalogId = null; _pendingExternalClickQueueIdx = -1;
+                    _pendingPlaylistFetch = null;
+                };
+                const _vlcPassthroughTeardown = () => {
+                    // Can't resolve to a specific track. Tear VLC down BEFORE letting MK run
+                    // setQueue — otherwise VLC keeps playing while MK rebuilds the queue,
+                    // corrupting the container index mapping and causing wrong-track navigation.
+                    // Keep _allowCDNTransition open until handleTrackChange closes it on NPIDF
+                    // so blockAppleCDN does not stall MK's incoming queue transition.
+                    console.log('[Kapple Music VLC] passthrough with teardown — handing off to MK');
+                    const _origSQ = _mkApiSaved?.setQueue;
+                    if (!_origSQ) return Promise.resolve();
+                    stopVLCPoll();
+                    unbridgeDuration();
+                    // Stop VLC subprocess immediately so it doesn't compete with MK's incoming media.
+                    // Awaited below, before MK's setQueue runs, so VLC is silent when MK's media starts.
+                    const _vlcStopped = leaveLossless({
+                        live: true, nextMode: 'aac',
+                        stop: () => fetch(ENGINE + '/api/v1/vlc/stop', { method: 'POST' }),
+                    }).then(r => { if (r.ok) _vlcLive = false; });
+                    deleteSession(_sessionId);
+                    _sessionId = null; _currentAssetId = null; _durationSec = 0;
+                    _vlcAudioAttach = null;
+                    showQualityBadge(null);
+                    _vlcMode = false;
+                    const _ae = document.getElementById('apple-music-player');
+                    if (_ae) {
+                        for (const _p of ['load','paused','currentTime','volume','muted','pause','play']) {
+                            try { delete _ae[_p]; } catch (_) {}
+                        }
+                        // Stop VLC audio from competing with MK's incoming media
+                        try { _ae.pause(); _ae.src = ''; _ae.load(); } catch (_) {}
+                    }
+                    mk.play                = _mkApiSaved.play;
+                    mk.setQueue            = _mkApiSaved.setQueue;
+                    mk.changeToMediaAtIndex = _mkApiSaved.changeToMediaAtIndex;
+                    _mkApiSaved            = null;
+                    if (typeof _savedGateTracingCleanup === 'function') { _savedGateTracingCleanup(); _savedGateTracingCleanup = null; }
+                    _allowCDNTransition    = true;
+                    _pendingExternalClickCatalogId = null; _pendingExternalClickQueueIdx = -1;
+                    if (_externalPlayGateTimer) clearTimeout(_externalPlayGateTimer);
+                    _externalPlayGateTimer = setTimeout(() => { _closeCDNGate(mk); }, 45000);
+                    return _vlcStopped.then(() => _origSQ.apply(mk, a)).catch(err => {
+                        console.warn('[Kapple Music VLC] passthrough setQueue rejected:', err?.message || err);
+                        _closeCDNGate(mk);
+                    });
+                };
+                if (_isAlbumQueueDesc(desc)) {
+                    const savedSQ = _mkApiSaved?.setQueue;
+                    if (_externalPlayGateTimer) clearTimeout(_externalPlayGateTimer);
+                    _externalPlayGateTimer = setTimeout(() => { _closeCDNGate(mk); }, 20000);
+                    return _resolveAlbumTrackIds(desc, mk).then(resolved => {
+                        if (!_mkApiSaved || _mkApiSaved.setQueue !== savedSQ) return;
+                        if (resolved?.ids?.length) {
+                            console.log('[Kapple Music VLC] album resolved:', resolved.ids.length, 'tracks startId=', resolved.startId);
+                            return _ownedGoto(resolved.ids, resolved.startId, 'vlc/album', _vlcCloseGate);
+                        }
+                        return _vlcPassthroughTeardown();
+                    });
                 }
-                mk.play                = _mkApiSaved.play;
-                mk.setQueue            = _mkApiSaved.setQueue;
-                mk.changeToMediaAtIndex = _mkApiSaved.changeToMediaAtIndex;
-                _mkApiSaved            = null;
-                _allowCDNTransition    = false;
-                _pendingExternalClickCatalogId = null; _pendingExternalClickQueueIdx = -1;
-                return _vlcStopped.then(() => _origSQ.apply(mk, a));
+                return _vlcPassthroughTeardown();
             };
             mk.changeToMediaAtIndex = (idx) => {
                 console.log('[VLC-MK] mk.changeToMediaAtIndex(' + idx + ')');
@@ -8843,6 +9072,7 @@ async function setup() {
             mk.removeEventListener('nowPlayingItemDidChange', onItem);
 
             if (itemChangeFired) return; // MK handled it; our main listener fires handleTrackChange.
+            if (_kappleInGotoTransition || _allowCDNTransition) return; // owned cross-album transition already in flight
 
             const curPos = mk.queue?.position ?? 0;
             if (curPos !== pos) return; // position already advanced (context switch)
@@ -8942,9 +9172,9 @@ async function setup() {
             if (targetId && itemId !== targetId) {
                 // Spurious NPIDF for the wrong track during transition — drop it.
                 console.log('[Kapple Music] NPIDF filtered: spurious event for', item?.attributes?.name, '(advancing to idx', _kappleGotoTarget, 'target id', targetId, ')');
-                // If the external play gate is still open, MK will route the wrong track.
-                // Close the gate and retry navigation so the correct track plays.
-                if (_allowCDNTransition || _mkApiSaved) {
+                // If the external play gate is still open (and no owned _kappleGoto owns
+                // the transition), close the gate and retry navigation so the right track plays.
+                if (!_kappleInGotoTransition && (_allowCDNTransition || _mkApiSaved)) {
                     if (_mkApiSaved) {
                         mk.play = _mkApiSaved.play;
                         mk.setQueue = _mkApiSaved.setQueue;
@@ -9108,6 +9338,7 @@ async function setup() {
         clearTimeout(trackFallbackTimer);
         if (mk.playbackState === PS?.loading || mk.playbackState === PS?.playing) {
             trackFallbackTimer = setTimeout(() => {
+                if (_kappleInGotoTransition || _kappleGotoTarget !== null || _allowCDNTransition) return;
                 const item = mk.nowPlayingItem;
                 const id = item?.playParams?.catalogId ?? item?.attributes?.playParams?.catalogId ?? item?.id;
                 if (!id || String(id) === String(_currentAssetId) || String(id) === String(_directPlayAdamId)) return;
@@ -9160,6 +9391,10 @@ async function setup() {
                 }
             }
         } else if (s === PS?.paused) {
+            if (_kappleInGotoTransition || _kappleGotoTarget !== null || _allowCDNTransition || _vlcLoading) {
+                console.log('[Kapple Music VLC] playbackStateDidChange → paused suppressed during transition/load');
+                return;
+            }
             console.log('[Kapple Music VLC] playbackStateDidChange → paused → pause');
             _vlcPaused = true;
             if (_sessionId) {

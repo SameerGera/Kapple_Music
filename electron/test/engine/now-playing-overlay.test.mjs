@@ -226,7 +226,7 @@ test('_takeWarmedSession rejects capability-mismatched sessions and deletes them
 test('engine-playback.js guards DirectPlay, early VLC 409, MV fallback, and badge reset', () => {
     assert.doesNotMatch(PB, /function _setLcdText\(/);
     assert.match(PB, /_beginClickPlayback\(targetSongId, mk, null, \{ pauseVlc: !directAlreadyOwns \}\)/);
-    assert.match(PB, /if \(directAlreadyOwns && _vlcLive && _directPlayOwns\(targetSongId\)\)/);
+    assert.match(PB, /if \(!_kappleInGotoTransition && _vlcLive && _directPlayOwns\(targetSongId\) && !\(_vlcMode && _vlcPollTimer\)\)/);
     assert.match(PB, /if \(earlyResp && \(earlyResp\.ok \|\| earlyResp\.status === 409\)\) return earlyResp;/);
     assert.match(PB, /if \(ctrl\.signal\.aborted \|\| !vlcResp \|\| vlcResp\.status === 409\) return;/);
     assert.match(PB, /if \(String\(pendingId\) === wantNorm\) handleTrackChange\(mk\);/);
