@@ -91,6 +91,17 @@ class SmartCache {
         window._kappleEngine?.on('prefetch.cancelled',  clearSlot);
     }
 
+    // Drop album/playlist warming as soon as the user clicks a track so those
+    // Open() calls and downloads do not share Apple bandwidth with playback.
+    cancelBrowseWarm() {
+        for (const slot of ['album', 'playlist', 'startup']) {
+            const jobId = this._jobs[slot];
+            if (!jobId) continue;
+            fetch(`${ENGINE}/api/v1/jobs/${jobId}`, { method: 'DELETE' }).catch(() => {});
+            this._jobs[slot] = null;
+        }
+    }
+
     // ── Context emission ───────────────────────────────────────────────────────
 
     async sendContext({ type, id, reason, slot, tracks, currentIndex, mk }) {

@@ -506,6 +506,110 @@ function _songIdFromHref(href) {
     return song ? song[1] : null;
 }
 
+let _optimisticNp = null;
+let _optimisticNpTimer = null;
+let _optimisticNpHoldUntil = 0;
+
+function _pageArtworkUrl() {
+    const img = document.querySelector(
+        '.artwork-component img, [data-testid="artwork-component"] img, .product-lockup__artwork img, .album-artwork img, picture img'
+    );
+    return img?.currentSrc || img?.src || '';
+}
+
+function _rowMetaForSong(adamId, e) {
+    const row = e?.target?.closest?.('[data-testid="track-list-item"], [data-testid="track-lockup"], [data-testid="library-track"], li, article')
+        || document.querySelector(`a[href*="/song/"][href*="/${adamId}"]`)?.closest('[data-testid="track-list-item"], [data-testid="track-lockup"], [data-testid="library-track"], li, article');
+    if (!row) return null;
+    const title = (row.querySelector('a[href*="/song/"]')?.textContent || row.querySelector('[data-testid="track-title"]')?.textContent || '').trim();
+    const artist = (row.querySelector('a[href*="/artist/"]')?.textContent
+        || document.querySelector('.headings__metadata a[href*="/artist/"], .product-creator a[href*="/artist/"]')?.textContent
+        || '').trim();
+    const art = row.querySelector('img')?.currentSrc || row.querySelector('img')?.src || _pageArtworkUrl();
+    return title ? { id: String(adamId), title, artist, art } : null;
+}
+
+function _queueMetaForSong(mk, adamId) {
+    const item = (mk?.queue?.items ?? []).find(it => _extractItemId(it) === String(adamId) || _numericCatalogId(it) === String(adamId));
+    const a = item?.attributes;
+    if (!a?.name) return null;
+    const art = (a.artwork?.url || '').replace('{w}', '300').replace('{h}', '300');
+    return { id: String(adamId), title: a.name, artist: a.artistName || '', art, item };
+}
+
+function _setLcdText(root, text) {
+    if (!root || !text) return;
+    const leaves = [...root.querySelectorAll('a, span, div')].filter(n =>
+        n.id !== 'kapple-quality-badge'
+        && !n.closest('#kapple-quality-badge')
+        && n.children.length === 0
+        && (n.textContent || '').trim()
+    );
+    if (leaves.length) leaves.forEach(n => { n.textContent = text; });
+}
+
+function _lcdRoot() {
+    return document.querySelector('[data-testid="lcd-metadata"], .player-lcd, .web-chrome-playback-lcd, amp-lcd');
+}
+
+function _paintOptimisticNowPlaying(meta) {
+    if (!meta?.title) return;
+    const same = _optimisticNp && _optimisticNp.id === meta.id;
+    _optimisticNp = meta;
+    const lcd = _lcdRoot();
+    if (lcd) {
+        const titleEl = lcd.querySelector('.marquee--primary, [data-testid="lcd-title"]');
+        const artistEl = lcd.querySelector('.marquee--secondary, [data-testid="lcd-subtitle"]');
+        if (titleEl) _setLcdText(titleEl, meta.title);
+        if (meta.artist && artistEl) _setLcdText(artistEl, meta.artist);
+    }
+    if (meta.art) {
+        document.querySelectorAll([
+            '.web-chrome-playback-lcd img',
+            '[data-testid="lcd-artwork"] img',
+            'amp-lcd img',
+            '.lcd-artwork img',
+            '.web-chrome-playback-controls__artwork img',
+            '.player-lcd img',
+            'amp-playback-controls-lcd img',
+        ].join(','))
+            .forEach(img => { if (img.src !== meta.art) img.src = meta.art; });
+    }
+    window.kappleBridge?.mprisUpdate?.({
+        status: 'Playing',
+        metadata: {
+            'xesam:title': meta.title,
+            'xesam:artist': meta.artist ? [meta.artist] : [],
+            'mpris:artUrl': meta.art || '',
+        },
+    });
+    if (!same) _optimisticNpHoldUntil = Date.now() + 8000;
+    if (!_optimisticNpTimer) {
+        const hold = () => {
+            if (!_optimisticNp || Date.now() > _optimisticNpHoldUntil) {
+                _optimisticNp = null;
+                _optimisticNpTimer = null;
+                return;
+            }
+            _paintOptimisticNowPlaying(_optimisticNp);
+            _optimisticNpTimer = setTimeout(hold, 80);
+        };
+        _optimisticNpTimer = setTimeout(hold, 80);
+    }
+}
+
+function _optimisticNowPlaying(adamId, mk, e) {
+    if (!adamId) return;
+    const meta = _queueMetaForSong(mk, adamId) || _rowMetaForSong(adamId, e);
+    if (meta) _paintOptimisticNowPlaying(meta);
+}
+
+function _beginClickPlayback(adamId, mk, e) {
+    window._kappleSmartCache?.cancelBrowseWarm?.();
+    if (_vlcLive) fetch(`${ENGINE}/api/v1/vlc/pause`, { method: 'POST' }).catch(() => {});
+    _optimisticNowPlaying(adamId, mk, e);
+}
+
 function _catalogIdFromClick(e) {
     let el = e?.target;
     for (let depth = 0; depth < 14 && el; depth++) {
@@ -1273,6 +1377,7 @@ function unbridgeDuration() {
 let _sessionId      = null;
 let _currentAssetId = null;
 let _earlyVlcSession = null; // session already handed to libvlc before MusicKit created <audio>
+let _earlyVlcLoadP = null;
 let _durationSec = 0;
 // Audio analysis for the current track (null = not yet fetched or unavailable).
 // Populated asynchronously after session open; used to refine gapless/crossfade timing.
@@ -4629,7 +4734,8 @@ function _closeCDNGate(mk) {
 }
 
 function _resetPlaybackState() {
-    setPlayState(PLAY_STATE.IDLE, 'reset');
+    // Keep the player chrome in the opening/playing path. Dropping to IDLE on
+    // every click made the LCD look empty until MusicKit finished its queue.
     if (_pipeCtrl)  { _pipeCtrl.abort();  _pipeCtrl  = null; }
     if (_abortCtrl) { _abortCtrl.abort(); _abortCtrl = null; }
     _directPlayAdamId = null; _directPlayGen = 0;
@@ -4664,10 +4770,13 @@ function _resetPlaybackState() {
     _sessionId      = null;
     _currentAssetId = null;
     _earlyVlcSession = null;
+    _earlyVlcLoadP = null;
     _durationSec = 0;
     // Do NOT reset _losslessWaitDone here — it's a one-shot per DRM state change,
     // not per track. Resetting it would re-enable the 2.5 s wait on every skip.
-    showQualityBadge(null);
+    // Keep the current badge until the next session reports its real rate.
+    // Clearing it on every click made the player chrome look idle while the
+    // next track was already loading.
 }
 
 async function _resolveSession(item, adamId, sf, mk) {
@@ -4968,15 +5077,25 @@ async function _setupVLCPath(mkAudio, sess, adamId, ctrl, t0) {
     _vlcLoading = true;
     // Start libvlc immediately; control proxies below install while the engine
     // attaches to the already-downloading cache file.
-    const vlcLoadP = (_earlyVlcSession && _earlyVlcSession === _sessionId)
-        ? Promise.resolve({ ok: true, text: async () => '' })
-        : fetch(`${ENGINE}/api/v1/vlc/load`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sessionId: _sessionId, assetId: adamId, startMs: 0 }),
-            signal: ctrl.signal,
-        });
+    const earlyLoadP = (_earlyVlcLoadP && _earlyVlcSession === _sessionId) ? _earlyVlcLoadP : null;
     _earlyVlcSession = null;
+    _earlyVlcLoadP = null;
+    const loadVlc = () => fetch(`${ENGINE}/api/v1/vlc/load`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: _sessionId, assetId: adamId, startMs: 0 }),
+        signal: ctrl.signal,
+    });
+    // Early load starts audio before MusicKit's <audio> exists. Skipping the
+    // real load without waiting for that request left the previous track playing
+    // after the thumbnail had already switched.
+    const vlcLoadP = (async () => {
+        if (earlyLoadP) {
+            const earlyResp = await earlyLoadP.catch(() => null);
+            if (earlyResp?.ok) return earlyResp;
+        }
+        return loadVlc();
+    })();
 
     _vlcPaused = false;
     _syncVLCControls();
@@ -5085,6 +5204,11 @@ async function _setupVLCPath(mkAudio, sess, adamId, ctrl, t0) {
 
     const vlcResp = await vlcLoadP;
     if (!vlcResp.ok) throw new Error(`VLC load: ${await vlcResp.text()}`);
+    // Click pauses the previous track immediately so the old song cannot keep
+    // playing under the new title. LoadSource starts the new file; resume in
+    // case the pause landed after that load.
+    _vlcPaused = false;
+    fetch(`${ENGINE}/api/v1/vlc/resume`, { method: 'POST' }).catch(() => {});
 
     // Every track opens unmuted at the remembered level. The player otherwise
     // keeps whatever the previous track left it at, including a mute or a 0.
@@ -5153,6 +5277,7 @@ async function _triggerDirectPlay(adamId, mk) {
     _directPlayGen    = myGen;
     _directPlayAdamId = adamId;
     setPlayState(PLAY_STATE.OPENING, `direct:${adamId}`);
+    if (_optimisticNp?.id === String(adamId)) _paintOptimisticNowPlaying(_optimisticNp);
 
     const sf = mk.storefrontId ?? 'us';
     const t0 = performance.now();
@@ -5194,6 +5319,7 @@ async function _triggerDirectPlay(adamId, mk) {
             sess = await sessResp.json();
         }
         if (genStale(myGen)) return;
+        _broadcastNowPlaying();
 
         // libvlc plays to PipeWire, not through MusicKit's <audio> element.
         // On the first click that element does not exist until setQueue finishes,
@@ -5203,13 +5329,14 @@ async function _triggerDirectPlay(adamId, mk) {
             _currentAssetId = adamId;
             _earlyVlcSession = sess.sessionId;
             _vlcLive = true;
-            fetch(`${ENGINE}/api/v1/vlc/load`, {
+            _earlyVlcLoadP = fetch(`${ENGINE}/api/v1/vlc/load`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ sessionId: sess.sessionId, assetId: adamId, startMs: 0 }),
             }).then(r => {
                 if (r.ok) console.log(`[Kapple Music DirectPlay] early VLC load ${adamId}`);
-            }).catch(() => {});
+                return r;
+            });
             showQualityBadge(sess.codec, sess.sampleRate, sess.bitDepth, sess.spatialAudio);
         }
 
@@ -7187,6 +7314,7 @@ async function setup() {
             ? (mk.queue?.items ?? []).find(it => _extractItemId(it) === targetSongId)
             : null;
         if (targetItem) sendMprisMetadata(targetItem);
+        _beginClickPlayback(targetSongId, mk);
 
         // Apply the destination immediately so a second skip does not reuse the
         // previous index while NPIDF is still in flight.
@@ -7207,6 +7335,7 @@ async function setup() {
                 _nativeSrcSet.call(_gotoAudio, '');
                 HTMLMediaElement.prototype.load.call(_gotoAudio);
             }
+            if (_optimisticNp) _paintOptimisticNowPlaying(_optimisticNp);
             if (_gotoAudio) {
                 try { delete _gotoAudio.load;        } catch (_) {}
                 try { delete _gotoAudio.paused;      } catch (_) {}
@@ -7801,7 +7930,12 @@ async function setup() {
             //      MK calls pause() (sets _msePaused=true) then play() during its track-change
             //      sequence; the proxy returns a never-resolving Promise → MK hangs forever.
             // Fixes mirror the VLC path: delete load/play overrides, clear _ourBlobUrl, open gate.
-            if (_allowCDNTransition) return; // gate already open from a previous click
+            if (_allowCDNTransition) {
+                const nextId = _catalogIdFromClick(e);
+                if (!nextId || nextId === _pendingExternalClickCatalogId || nextId === String(_directPlayAdamId || '')) return;
+                _allowCDNTransition = false;
+                if (_savedAacApiRestore) { _savedAacApiRestore(); _savedAacApiRestore = null; }
+            }
             const _aacMkAudio = getMKAudio();
             if (_aacMkAudio) {
                 try { delete _aacMkAudio.load; } catch (_) {}
@@ -7869,6 +8003,7 @@ async function setup() {
             // Store the promise so the setQueue wrapper can await it before calling MK's
             // setQueue — this ensures MSE has claimed mkAudio before MK touches it.
             console.log('[Kapple Music AAC-GATE] catalogId=' + (aacCatalogId || 'not-found'));
+            if (aacCatalogId) _beginClickPlayback(aacCatalogId, mk, e);
             _directPlayPromise = aacCatalogId ? _triggerDirectPlay(aacCatalogId, mk) : null;
             if (_directPlayPromise) _directPlayPromise.catch(() => {});
             if (_DEBUG) console.log('[Kapple Music click] external play in AAC mode — opening CDN gate'
@@ -8211,7 +8346,14 @@ async function setup() {
                 console.log('[Kapple Music VLC-GATE] MV click-action — skipping interceptor, allowing navigation');
                 return;
             }
-            if (_mkApiSaved) return;
+            if (_mkApiSaved) {
+                const nextId = _catalogIdFromClick(e);
+                if (!nextId || nextId === _pendingExternalClickCatalogId || nextId === String(_directPlayAdamId || '')) return;
+                mk.play = _mkApiSaved.play;
+                mk.setQueue = _mkApiSaved.setQueue;
+                mk.changeToMediaAtIndex = _mkApiSaved.changeToMediaAtIndex;
+                _mkApiSaved = null;
+            }
             // MK's setQueue reuses the existing mkAudio element. It calls:
             //   mkAudio.src = ''  → fine
             //   mkAudio.load()    → BLOCKED by our instance override → Promise hangs, NPIDF never fires
@@ -8292,6 +8434,7 @@ async function setup() {
             _muteMKAudio();
             console.log('[Kapple Music VLC-GATE] catalogId=' + (_pendingExternalClickCatalogId || 'not-found'));
             if (_pendingExternalClickCatalogId) {
+                _beginClickPlayback(_pendingExternalClickCatalogId, mk, e);
                 _clickAtMs = Date.now();
                 _directPlayPromise = _triggerDirectPlay(_pendingExternalClickCatalogId, mk);
                 _directPlayPromise.catch(() => {});
@@ -8640,6 +8783,11 @@ async function setup() {
 
     mk.addEventListener('nowPlayingItemDidChange', async () => {
         console.log('[NPIDF] fired item=' + (mk.nowPlayingItem?.attributes?.name || 'null') + ' allowCDN=' + _allowCDNTransition + ' kappleGotoTarget=' + _kappleGotoTarget);
+        const npId = _numericCatalogId(mk.nowPlayingItem);
+        if (_optimisticNp && npId && npId === _optimisticNp.id) {
+            _optimisticNp = null;
+            _optimisticNpHoldUntil = 0;
+        }
         // During a controlled _kappleGoto transition, filter out spurious NPIDFs.
         // setQueue fires a null NPIDF (item === null) that must be fully suppressed —
         // if we let it through, _clearAdvancing() releases the lock early and
